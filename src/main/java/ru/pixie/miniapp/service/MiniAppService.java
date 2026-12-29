@@ -280,6 +280,8 @@ public class MiniAppService {
                             WHERE id = ?
                             """, uid, plan.code(), wid);
                 }
+                // Re-seed initial competitors & services to match the newly paid tariff limits (3/5/10 & 5/10/25)
+                reseedInitialCompetitorsAndServices(wid, companyId, plan.compLimit(), plan.servicesLimit());
             } else if (wsV30 && lineflowContactId != null && lineflowContactId > 0) {
                 jdbc.update("""
                         UPDATE saas.workspaces
@@ -376,6 +378,29 @@ public class MiniAppService {
             }
         }, companyId);
 
+        // Enforce tariff limit on pre-selected competitors; during initial onboarding auto-select up to full tariff limit
+        int compLimit = ((Number) ws.get("competitorsLimit")).intValue();
+        boolean onboardingDone = Boolean.TRUE.equals(ws.get("onboardingCompleted"));
+        int compSelCount = 0;
+        for (Map<String, Object> m : compCandidates.values()) {
+            if (Boolean.TRUE.equals(m.get("selected"))) {
+                if (compSelCount < compLimit) {
+                    compSelCount++;
+                } else {
+                    m.put("selected", false);
+                }
+            }
+        }
+        if (!onboardingDone && compSelCount < compLimit) {
+            for (Map<String, Object> m : compCandidates.values()) {
+                if (compSelCount >= compLimit) break;
+                if (!Boolean.TRUE.equals(m.get("selected"))) {
+                    m.put("selected", true);
+                    compSelCount++;
+                }
+            }
+        }
+
         // 2. Services (unified own_service_id + SVC:<id> + legacy canonical_code fallback)
         Set<Long> selectedSvcIds = new LinkedHashSet<>();
         Set<String> selectedLegacyCodes = new LinkedHashSet<>();
@@ -463,6 +488,27 @@ public class MiniAppService {
             m.put("selected", sel);
             svcMap.put(sid, m);
         }, companyId);
+
+        int svcLimit = ((Number) ws.get("servicesLimit")).intValue();
+        int svcSelCount = 0;
+        for (Map<String, Object> m : svcMap.values()) {
+            if (Boolean.TRUE.equals(m.get("selected"))) {
+                if (svcSelCount < svcLimit) {
+                    svcSelCount++;
+                } else {
+                    m.put("selected", false);
+                }
+            }
+        }
+        if (!onboardingDone && svcSelCount < svcLimit) {
+            for (Map<String, Object> m : svcMap.values()) {
+                if (svcSelCount >= svcLimit) break;
+                if (!Boolean.TRUE.equals(m.get("selected"))) {
+                    m.put("selected", true);
+                    svcSelCount++;
+                }
+            }
+        }
 
         Map<String, Object> schedule = loadSchedule(workspaceId, city, plan.isDaily());
 
@@ -959,13 +1005,22 @@ public class MiniAppService {
     }
 
     private void seedDefaults(long workspaceId, long companyId, int compLimit, int svcLimit, String city, String safeTg, Long tgUserId) {
+        reseedInitialCompetitorsAndServices(workspaceId, companyId, compLimit, svcLimit);
+        ensureScheduleAndRecipient(workspaceId, city, safeTg, tgUserId);
+    }
+
+    private void reseedInitialCompetitorsAndServices(long workspaceId, long companyId, int compLimit, int svcLimit) {
         jdbc.update("""
                 INSERT INTO saas.tracked_salons (workspace_id, company_id, role, distance_m, sort_order, source, is_active)
                 VALUES (?, ?, 'OWN', 0, 0, 'AUTO', true) ON CONFLICT DO NOTHING
                 """, workspaceId, companyId);
+        jdbc.update("DELETE FROM saas.tracked_salons WHERE workspace_id = ? AND role = 'COMPETITOR'", workspaceId);
         List<Long> comps = jdbc.query("""
-                SELECT target_company_id FROM collect.salon_competitor_edges
-                WHERE source_company_id = ? ORDER BY rank_order ASC LIMIT ?
+                SELECT e.target_company_id
+                FROM collect.salon_competitor_edges e
+                JOIN app.platform_companies c ON c.id = e.target_company_id
+                WHERE e.source_company_id = ? AND c.is_active = TRUE
+                ORDER BY e.rank_order ASC LIMIT ?
                 """, (rs, i) -> rs.getLong("target_company_id"), companyId, compLimit);
         int ord = 1;
         for (long c : comps) {
@@ -975,6 +1030,7 @@ public class MiniAppService {
                     """, workspaceId, c, ord++);
         }
 
+        jdbc.update("DELETE FROM saas.tracked_services WHERE workspace_id = ?", workspaceId);
         List<Map<String, Object>> svcs = jdbc.query("""
                 SELECT DISTINCT ON (COALESCE(s.canonical_code, 'ID_' || s.id))
                        s.id, s.name, COALESCE(t.is_anchor, false) AS is_anchor
@@ -1012,7 +1068,6 @@ public class MiniAppService {
                         """, workspaceId, rowKey, title, sOrd++);
             }
         }
-        ensureScheduleAndRecipient(workspaceId, city, safeTg, tgUserId);
     }
 
     private void ensureScheduleAndRecipient(long workspaceId, String city, String safeTg, Long tgUserId) {
@@ -1139,6 +1194,8 @@ public class MiniAppService {
 
         int updated = 0;
         for (Long wid : wsIds) {
+            jdbc.update("DELETE FROM saas.tracked_salons WHERE workspace_id = ? AND role = 'COMPETITOR'", wid);
+            jdbc.update("DELETE FROM saas.tracked_services WHERE workspace_id = ?", wid);
             if (supportsWsV30()) {
                 updated += jdbc.update("""
                         UPDATE saas.workspaces
