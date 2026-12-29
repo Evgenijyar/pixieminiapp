@@ -6,6 +6,61 @@
   const tg = window.Telegram && window.Telegram.WebApp;
   if (tg) { tg.ready(); tg.expand(); }
 
+  function applyTheme(next, persist) {
+    const t = next === 'dark' ? 'dark' : 'light';
+    document.documentElement.dataset.theme = t;
+    document.documentElement.dataset.palette = 'indigo-mint';
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) meta.content = t;
+    if (persist) { try { localStorage.setItem('pixie-miniapp-theme', t); } catch (_) {} }
+    try {
+      if (tg && tg.setHeaderColor) tg.setHeaderColor(t === 'dark' ? '#17152B' : '#1E1C38');
+      if (tg && tg.setBackgroundColor) tg.setBackgroundColor(t === 'dark' ? '#111021' : '#F6F5FC');
+    } catch (_) {}
+  }
+  applyTheme(document.documentElement.dataset.theme || 'light', false);
+
+  function themeIconSvg() {
+    const isDark = document.documentElement.dataset.theme === 'dark';
+    return isDark
+      ? '<svg viewBox="0 0 24 24" fill="none" stroke="#F2B05E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/><line x1="6.34" y1="17.66" x2="4.93" y2="19.07"/><line x1="19.07" y1="4.93" x2="17.66" y2="17.66"/></svg>'
+      : '<svg viewBox="0 0 24 24" fill="none" stroke="#2CE5A7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+  }
+
+  function renderBrandBanner(ws, subtitle, stepNum) {
+    const dots = stepNum
+      ? `<div class="step-bar"><div class="step-dot ${stepNum >= 1 ? 'done' : ''}"></div><div class="step-dot ${stepNum >= 2 ? 'done' : ''}"></div><div class="step-dot ${stepNum >= 3 ? 'done' : ''}"></div></div>`
+      : '';
+    return `
+      <div class="brand-banner">
+        <div class="brand-row">
+          <div class="brand-left">
+            <img class="brand-avatar" src="${esc(urlOf(ws.mascotAsset))}" alt="Пикси">
+            <div style="min-width:0;">
+              <div class="brand-title">${esc(ws.salonName)} <span class="brand-badge">AI</span></div>
+              <div class="brand-sub">${esc(subtitle)}</div>
+            </div>
+          </div>
+          <button type="button" class="theme-toggle-pill" id="btnThemeToggle" aria-label="Переключить тему">${themeIconSvg()}</button>
+        </div>
+        ${dots}
+      </div>
+    `;
+  }
+
+  function bindThemeToggle(rerenderFn) {
+    const btn = document.getElementById('btnThemeToggle');
+    if (btn) {
+      btn.addEventListener('click', () => {
+        haptic('light');
+        const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+        applyTheme(next, true);
+        btn.innerHTML = themeIconSvg();
+        if (rerenderFn) rerenderFn();
+      });
+    }
+  }
+
   const DAYS_RU = [
     { id: 1, short: 'Пн', full: 'Понедельник' },
     { id: 2, short: 'Вт', full: 'Вторник' },
@@ -109,14 +164,7 @@
         if (!allComps.some(c => c.companyId === ex.companyId)) allComps.unshift(ex);
       }
       app.innerHTML = `
-        <div class="header">
-          <img src="${esc(urlOf(ws.mascotAsset))}" alt="Пикси">
-          <div>
-            <strong>${esc(ws.salonName)}</strong>
-            <div class="muted" style="font-size:12px;">Шаг 1 из 3 · Конкуренты (${selectedCompIds.size} из ${compLimit})</div>
-          </div>
-        </div>
-        <div class="step-bar"><div class="step-dot done"></div><div class="step-dot"></div><div class="step-dot"></div></div>
+        ${renderBrandBanner(ws, `Шаг 1 из 3 · Конкуренты (${selectedCompIds.size} из ${compLimit})`, 1)}
         <div class="card">
           <input type="search" id="wSearch" placeholder="Найти салон по всему городу (от 2 букв)…">
           <div id="wSearchBox" style="display:flex; flex-direction:column; gap:8px;"></div>
@@ -141,6 +189,7 @@
         </div></div>
       `;
 
+      bindThemeToggle();
       document.getElementById('wCompList').addEventListener('change', (e) => {
         const cb = e.target.closest('input[data-cid]');
         if (!cb) return;
@@ -213,14 +262,7 @@
         if (!allSvcs.some(s => s.serviceId === ex.serviceId)) allSvcs.unshift(ex);
       }
       app.innerHTML = `
-        <div class="header">
-          <img src="${esc(urlOf(ws.mascotAsset))}" alt="Пикси">
-          <div>
-            <strong>${esc(ws.salonName)}</strong>
-            <div class="muted" style="font-size:12px;">Шаг 2 из 3 · Услуги (${selectedSvcIds.size} из ${svcLimit})</div>
-          </div>
-        </div>
-        <div class="step-bar"><div class="step-dot done"></div><div class="step-dot done"></div><div class="step-dot"></div></div>
+        ${renderBrandBanner(ws, `Шаг 2 из 3 · Услуги (${selectedSvcIds.size} из ${svcLimit})`, 2)}
         <div class="card">
           <input type="search" id="wSvcSearch" placeholder="Найти услугу в вашем прайсе (от 2 букв)…">
           <div id="wSvcSearchBox" style="display:flex; flex-direction:column; gap:8px;"></div>
@@ -241,6 +283,7 @@
         </div></div>
       `;
 
+      bindThemeToggle();
       document.getElementById('wSvcList').addEventListener('change', (e) => {
         const cb = e.target.closest('input[data-sid]');
         if (!cb) return;
@@ -316,14 +359,7 @@
       const tzOptions = tzInList ? TIMEZONES : [{ id: schedTz, label: schedTz }, ...TIMEZONES];
 
       app.innerHTML = `
-        <div class="header">
-          <img src="${esc(urlOf(ws.mascotAsset))}" alt="Пикси">
-          <div>
-            <strong>${esc(ws.salonName)}</strong>
-            <div class="muted" style="font-size:12px;">Шаг 3 из 3 · Расписание отчётов</div>
-          </div>
-        </div>
-        <div class="step-bar"><div class="step-dot done"></div><div class="step-dot done"></div><div class="step-dot done"></div></div>
+        ${renderBrandBanner(ws, 'Шаг 3 из 3 · Расписание отчётов', 3)}
         <div class="card">
           ${ws.isDaily
             ? `<div class="badge badge-ok" style="align-self:flex-start;">Тариф «Горизонт» · отчёт каждый день</div>`
@@ -348,6 +384,7 @@
         </div></div>
       `;
 
+      bindThemeToggle();
       const dg = document.getElementById('wDayGrid');
       if (dg) {
         dg.addEventListener('click', (e) => {
@@ -399,18 +436,17 @@
     const ws = state.workspace;
     const access = lastCabinetAccess;
     app.innerHTML = `
-      <div class="step-bar"><div class="step-dot done"></div><div class="step-dot done"></div><div class="step-dot done"></div></div>
-      <div class="card" style="align-items:center; text-align:center; padding:20px 16px;">
-        <img src="${esc(urlOf(ws.mascotAsset))}" alt="Пикси" style="width:84px; height:84px; border-radius:18px; background:#fff; padding:6px; object-fit:contain;">
-        <h2 style="margin:6px 0 0;">Пикси настроен!</h2>
-        <div class="muted" style="font-size:13px;">
+      <div class="hero-dark-card">
+        <img class="hero-mascot" src="${esc(urlOf(ws.mascotAsset))}" alt="Пикси">
+        <h2>Пикси настроен! <span class="brand-badge">AI</span></h2>
+        <div class="hero-sub">
           Тариф «${esc(ws.tariffName)}» · конкурентов: ${selectedCompIds.size} · услуг: ${selectedSvcIds.size}<br>
           Отчёты: ${esc(formatScheduleSummary(ws))}
         </div>
         <button type="button" class="primary full" id="btnReturnChat">Вернуться в чат за первым отчётом</button>
       </div>
       <div class="card">
-        <strong>Доступ в личный кабинет на ПК</strong>
+        <div class="card-title">Доступ в личный кабинет на ПК</div>
         ${access && access.formattedCode ? `
           <div class="code-box">
             <div>
@@ -421,7 +457,7 @@
           </div>
           <div class="muted" style="font-size:12px;">Откройте на компьютере: <strong>${esc(access.cabinetUrl)}</strong></div>
         ` : ''}
-        <button type="button" class="full" id="btnOpenCabDone">Открыть кабинет в 1 клик (если Telegram на ПК)</button>
+        <button type="button" class="full" id="btnOpenCabDone">Открыть кабинет в 1 клик</button>
         <button type="button" class="full" id="btnToConsole">Перейти в пульт Mini App</button>
       </div>
     `;
@@ -455,19 +491,16 @@
             ? '<div class="muted" style="font-size:12.5px;">Первый PDF-отчёт сейчас формируется и придёт в чат бота.</div><button type="button" class="full" id="btnRefreshState">Обновить статус отчёта</button>'
             : '');
       body = `
+        ${renderBrandBanner(ws, `Тариф «${ws.tariffName}» · ${selectedCompIds.size}/${ws.competitorsLimit} конк. · ${selectedSvcIds.size}/${ws.servicesLimit} усл.`, 0)}
         <div class="card">
-          <div class="header">
-            <img src="${esc(urlOf(ws.mascotAsset))}" alt="Пикси">
-            <div>
-              <strong>${esc(ws.salonName)}</strong>
-              <div class="muted" style="font-size:12px;">Тариф «${esc(ws.tariffName)}» · ${selectedCompIds.size} из ${ws.competitorsLimit} конкурентов · ${selectedSvcIds.size} из ${ws.servicesLimit} услуг</div>
-            </div>
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+            <span class="card-title">Отчёты</span>
+            <span class="badge badge-ok">${esc(formatScheduleSummary(ws))}</span>
           </div>
-          <div class="muted" style="font-size:12.5px;">Расписание: <strong>${esc(formatScheduleSummary(ws))}</strong></div>
           ${pdfBlock}
         </div>
         <div class="card">
-          <strong>Личный кабинет на компьютере</strong>
+          <div class="card-title">Личный кабинет на компьютере</div>
           ${access && access.formattedCode ? `
             <div class="code-box">
               <div>
@@ -479,58 +512,78 @@
             <div class="muted" style="font-size:12px;">Сайт: <strong>${esc(access.cabinetUrl)}</strong></div>
           ` : ''}
           <button type="button" class="primary full" id="btnGetAuthCode">Получить 6-значный код для ПК</button>
-          <button type="button" class="full" id="btnMagicCab">Открыть кабинет в 1 клик (если Telegram на ПК)</button>
+          <button type="button" class="full" id="btnMagicCab">Открыть кабинет в 1 клик</button>
           ${devMode ? '<button type="button" class="full" id="btnRestartTest">Сбросить онбординг (тест визарда)</button>' : ''}
         </div>
       `;
     } else if (activeTab === 'setup') {
       body = `
+        ${renderBrandBanner(ws, 'Настройка мониторинга', 0)}
         <div class="card">
-          <strong>Конкуренты</strong>
-          <div class="muted" style="font-size:12.5px;">Выбрано ${selectedCompIds.size} из ${ws.competitorsLimit}</div>
+          <div style="display:flex; align-items:center; justify-content:space-between;">
+            <span class="card-title">Конкуренты</span>
+            <span class="badge">${selectedCompIds.size} из ${ws.competitorsLimit}</span>
+          </div>
           <button type="button" class="primary full" id="btnEditComps">Изменить конкурентов</button>
         </div>
         <div class="card">
-          <strong>Отслеживаемые услуги</strong>
-          <div class="muted" style="font-size:12.5px;">Выбрано ${selectedSvcIds.size} из ${ws.servicesLimit}</div>
+          <div style="display:flex; align-items:center; justify-content:space-between;">
+            <span class="card-title">Отслеживаемые услуги</span>
+            <span class="badge">${selectedSvcIds.size} из ${ws.servicesLimit}</span>
+          </div>
           <button type="button" class="primary full" id="btnEditSvcs">Изменить услуги</button>
         </div>
         <div class="card">
-          <strong>Расписание отчётов</strong>
-          <div class="muted" style="font-size:12.5px;">${esc(formatScheduleSummary(ws))}</div>
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+            <span class="card-title">Расписание отчётов</span>
+            <span class="badge badge-ok">${esc(formatScheduleSummary(ws))}</span>
+          </div>
           <button type="button" class="full" id="btnEditSched">Изменить день и время</button>
         </div>
       `;
     } else if (activeTab === 'tariffs') {
-      body = (state.plans || []).map(p => {
+      body = renderBrandBanner(ws, `Текущий тариф: «${ws.tariffName}»`, 0) + (state.plans || []).map(p => {
         const cur = p.code === ws.tariffCode;
-        return `<div class="card">
+        return `<div class="card tariff-card ${cur ? 'current' : ''}">
           <div class="header">
             <img src="${esc(urlOf(p.mascot))}" alt="${esc(p.nameRu)}">
             <div>
-              <strong>${esc(p.nameRu)}</strong> ${cur ? '<span class="badge">Текущий</span>' : ''}
+              <strong>${esc(p.nameRu)}</strong> ${cur ? '<span class="badge badge-ok">Текущий</span>' : (p.code === 'rhythm' ? '<span class="badge">Популярный</span>' : '')}
               <div class="muted" style="font-size:12px;">${esc(p.tagline)}</div>
             </div>
           </div>
-          <div style="font-size:18px; font-weight:800;">${p.priceRub.toLocaleString('ru-RU')} ₽ / мес</div>
+          <div class="tariff-price">${p.priceRub.toLocaleString('ru-RU')} ₽ <span>/ мес</span></div>
           ${cur ? '<button type="button" disabled class="full">Активен</button>'
                 : `<button type="button" class="primary full" data-plan="${esc(p.code)}">Перейти на «${esc(p.nameRu)}»</button>`}
         </div>`;
-      }).join('') + (ws.autoRenew ? '<button type="button" class="full" id="btnCancelMini" style="color:#fb7185;">Отключить автопродление в 1 клик</button>' : '<div class="muted" style="text-align:center;">Автопродление отключено</div>');
+      }).join('') + (ws.autoRenew ? '<button type="button" class="full danger-subtle" id="btnCancelMini">Отключить автопродление в 1 клик</button>' : '<div class="muted" style="text-align:center;">Автопродление отключено</div>');
     } else if (activeTab === 'faq') {
-      body = `<div class="card"><strong>Частые вопросы</strong>${(state.faq || []).map(f => `
+      body = renderBrandBanner(ws, 'Частые вопросы', 0) + `<div class="card"><div class="card-title">Ответы</div>${(state.faq || []).map(f => `
         <details class="faq-item"><summary>${esc(f.q)}</summary><p>${esc(f.a)}</p></details>
       `).join('')}</div>`;
     }
 
     app.innerHTML = `${body}
-      <div class="bottom-bar"><div class="bottom-inner">
-        <button type="button" class="tab-btn ${activeTab === 'home' ? 'active' : ''}" data-tab="home">Главная</button>
-        <button type="button" class="tab-btn ${activeTab === 'setup' ? 'active' : ''}" data-tab="setup">Настройка</button>
-        <button type="button" class="tab-btn ${activeTab === 'tariffs' ? 'active' : ''}" data-tab="tariffs">Тарифы</button>
-        <button type="button" class="tab-btn ${activeTab === 'faq' ? 'active' : ''}" data-tab="faq">FAQ</button>
+      <div class="bottom-bar dock-mode"><div class="bottom-dock">
+        <button type="button" class="tab-btn ${activeTab === 'home' ? 'active' : ''}" data-tab="home">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span>Главная</span>
+        </button>
+        <button type="button" class="tab-btn ${activeTab === 'setup' ? 'active' : ''}" data-tab="setup">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>Настройка</span>
+        </button>
+        <button type="button" class="tab-btn ${activeTab === 'tariffs' ? 'active' : ''}" data-tab="tariffs">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
+          <span>Тарифы</span>
+        </button>
+        <button type="button" class="tab-btn ${activeTab === 'faq' ? 'active' : ''}" data-tab="faq">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          <span>FAQ</span>
+        </button>
       </div></div>
     `;
+    bindThemeToggle();
 
     app.querySelectorAll('[data-tab]').forEach(b => b.addEventListener('click', () => {
       haptic('light');
