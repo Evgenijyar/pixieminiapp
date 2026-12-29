@@ -142,6 +142,43 @@ public class TelegramInitDataVerifier {
         }
     }
 
+    /**
+     * Issues a short-lived (5-minute) HS256-signed download token scoped strictly to {@code workspaceId},
+     * enabling native Telegram WebView downloads via {@code tg.downloadFile} / {@code tg.openLink}.
+     */
+    public String issueDownloadToken(long workspaceId) {
+        if (workspaceId <= 0) throw new IllegalArgumentException("Invalid workspaceId");
+        try {
+            long exp = Instant.now().getEpochSecond() + 300L;
+            String payload = "dl:" + workspaceId + ":" + exp;
+            String pl = b64(payload.getBytes(StandardCharsets.UTF_8));
+            String sig = b64(hmacSha256(jwtSecret, pl.getBytes(StandardCharsets.UTF_8)));
+            return pl + "." + sig;
+        } catch (Exception e) {
+            throw new IllegalStateException("Download token sign error", e);
+        }
+    }
+
+    public Optional<Long> verifyDownloadToken(String token) {
+        if (token == null || token.isBlank()) return Optional.empty();
+        String[] parts = token.trim().split("\\.");
+        if (parts.length != 2) return Optional.empty();
+        try {
+            byte[] expected = hmacSha256(jwtSecret, parts[0].getBytes(StandardCharsets.UTF_8));
+            byte[] actual = Base64.getUrlDecoder().decode(parts[1]);
+            if (!MessageDigest.isEqual(expected, actual)) return Optional.empty();
+            String decoded = new String(Base64.getUrlDecoder().decode(parts[0]), StandardCharsets.UTF_8);
+            String[] segs = decoded.split(":");
+            if (segs.length != 3 || !"dl".equals(segs[0])) return Optional.empty();
+            long wid = Long.parseLong(segs[1]);
+            long exp = Long.parseLong(segs[2]);
+            if (wid <= 0 || exp < Instant.now().getEpochSecond()) return Optional.empty();
+            return Optional.of(wid);
+        } catch (Exception e) {
+            return Optional.empty();
+        }
+    }
+
     private static byte[] hmacSha256(byte[] key, byte[] data) throws Exception {
         Mac mac = Mac.getInstance("HmacSHA256");
         mac.init(new SecretKeySpec(key, "HmacSHA256"));

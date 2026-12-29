@@ -13,6 +13,7 @@ import ru.pixie.miniapp.security.TelegramInitDataVerifier.MiniAppPrincipal;
 import ru.pixie.miniapp.service.MiniAppService;
 
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -27,22 +28,29 @@ public class MiniAppController {
     public record SaveSvcsReq(List<Long> serviceIds, List<String> canonicalCodes) {}
     public record SaveScheduleReq(Integer reportDayOfWeek, Integer reportHour, String timezone) {}
     public record TariffReq(String tariffCode) {}
+    public record TestResetReq(Long companyId, Long telegramChatId) {}
 
     private final TelegramInitDataVerifier verifier;
     private final MiniAppLaunchTokenVerifier launchVerifier;
     private final MiniAppService service;
     private final boolean devMode;
+    private final String publicMiniAppBaseUrl;
+    private final String internalWebhookSecret;
 
     public MiniAppController(
             TelegramInitDataVerifier verifier,
             MiniAppLaunchTokenVerifier launchVerifier,
             MiniAppService service,
-            @Value("${pixie.miniapp.dev-mode:true}") boolean devMode
+            @Value("${pixie.miniapp.dev-mode:true}") boolean devMode,
+            @Value("${pixie.miniapp.public-url:${PIXIE_MINIAPP_URL:http://127.0.0.1:8083/miniapp}}") String publicMiniAppBaseUrl,
+            @Value("${pixie.lineflow.webhook-secret:}") String internalWebhookSecret
     ) {
         this.verifier = verifier;
         this.launchVerifier = launchVerifier;
         this.service = service;
         this.devMode = devMode;
+        this.publicMiniAppBaseUrl = (publicMiniAppBaseUrl == null ? "http://127.0.0.1:8083/miniapp" : publicMiniAppBaseUrl.trim()).replaceAll("/+$", "");
+        this.internalWebhookSecret = internalWebhookSecret == null ? "" : internalWebhookSecret.trim();
     }
 
     @PostMapping("/auth/telegram")
@@ -179,9 +187,33 @@ public class MiniAppController {
         return service.issueCabinetAuthAccess(p.userId(), p.workspaceId(), p.telegramUserId());
     }
 
-    @GetMapping("/reports/latest/pdf")
-    public ResponseEntity<?> latestPdf(@AuthenticationPrincipal MiniAppPrincipal p) {
+    @PostMapping("/reports/latest/download-url")
+    public ResponseEntity<?> latestPdfDownloadUrl(@AuthenticationPrincipal MiniAppPrincipal p) {
         Map<String, Object> pdf = service.getLatestReportPdf(p.workspaceId());
+        if (pdf == null) {
+            return ResponseEntity.status(404).body(Map.of("error", "Первый отчёт ещё формируется — он скоро придёт в чат бота"));
+        }
+        String dlToken = verifier.issueDownloadToken(p.workspaceId());
+        String fileName = String.valueOf(pdf.get("fileName"));
+        String url = publicMiniAppBaseUrl + "/api/miniapp/reports/latest/pdf?dl=" + dlToken;
+        return ResponseEntity.ok(Map.of("url", url, "fileName", fileName));
+    }
+
+    @GetMapping("/reports/latest/pdf")
+    public ResponseEntity<?> latestPdf(
+            @AuthenticationPrincipal MiniAppPrincipal p,
+            @RequestParam(value = "dl", required = false) String dlToken
+    ) {
+        Long workspaceId = null;
+        if (p != null) {
+            workspaceId = p.workspaceId();
+        } else if (dlToken != null && !dlToken.isBlank()) {
+            workspaceId = verifier.verifyDownloadToken(dlToken).orElse(null);
+        }
+        if (workspaceId == null || workspaceId <= 0) {
+            return ResponseEntity.status(401).body(Map.of("error", "Требуется авторизация для скачивания отчёта"));
+        }
+        Map<String, Object> pdf = service.getLatestReportPdf(workspaceId);
         if (pdf == null) {
             return ResponseEntity.status(404).body(Map.of("error", "Первый отчёт ещё формируется — он скоро придёт в чат бота"));
         }
@@ -192,6 +224,26 @@ public class MiniAppController {
                 .contentType(MediaType.APPLICATION_PDF)
                 .header(HttpHeaders.CONTENT_DISPOSITION, cd.toString())
                 .body(bytes);
+    }
+
+    @PostMapping("/internal/test-reset")
+    public ResponseEntity<?> internalTestReset(
+            @RequestHeader(value = "X-Webhook-Secret", required = false) String headerSecret,
+            @RequestBody(required = false) TestResetReq req
+    ) {
+        if (internalWebhookSecret.isEmpty()) {
+            return ResponseEntity.status(503).body(Map.of("error", "Webhook secret not configured"));
+        }
+        byte[] exp = internalWebhookSecret.getBytes(StandardCharsets.UTF_8);
+        byte[] got = (headerSecret == null ? "" : headerSecret.trim()).getBytes(StandardCharsets.UTF_8);
+        if (!MessageDigest.isEqual(exp, got)) {
+            return ResponseEntity.status(401).body(Map.of("error", "Invalid secret"));
+        }
+        if (req == null || ((req.companyId() == null || req.companyId() <= 0) && (req.telegramChatId() == null || req.telegramChatId() <= 0))) {
+            return ResponseEntity.badRequest().body(Map.of("error", "companyId or telegramChatId required"));
+        }
+        int resetCount = service.resetTestWorkspace(req.companyId(), req.telegramChatId());
+        return ResponseEntity.ok(Map.of("ok", true, "resetWorkspaces", resetCount));
     }
 
     @PostMapping("/tariff")

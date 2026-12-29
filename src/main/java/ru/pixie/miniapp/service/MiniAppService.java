@@ -1116,4 +1116,59 @@ public class MiniAppService {
         args[idx] = extra;
         return args;
     }
+
+    /**
+     * Resets a test workspace back to unpaid / pre-onboarding state so the post-payment Telegram flow
+     * can be re-tested cleanly from scratch.
+     */
+    @Transactional
+    public int resetTestWorkspace(Long companyId, Long telegramChatId) {
+        List<Long> wsIds = new ArrayList<>();
+        if (companyId != null && companyId > 0) {
+            wsIds.addAll(jdbc.queryForList(
+                    "SELECT id FROM saas.workspaces WHERE company_id = ?", Long.class, companyId));
+        }
+        if (wsIds.isEmpty() && telegramChatId != null && telegramChatId > 0) {
+            wsIds.addAll(jdbc.queryForList("""
+                    SELECT w.id FROM saas.workspaces w
+                    JOIN saas.users u ON u.id = w.owner_user_id
+                    WHERE u.telegram_chat_id = ?
+                    """, Long.class, telegramChatId));
+        }
+        if (wsIds.isEmpty()) return 0;
+
+        int updated = 0;
+        for (Long wid : wsIds) {
+            if (supportsWsV30()) {
+                updated += jdbc.update("""
+                        UPDATE saas.workspaces
+                        SET onboarding_completed = FALSE,
+                            first_report_sent = FALSE,
+                            first_report_status = 'NONE',
+                            paid_until = NULL,
+                            auto_renew = FALSE,
+                            status = 'TRIAL',
+                            updated_at = clock_timestamp()
+                        WHERE id = ?
+                        """, wid);
+                jdbc.update("DELETE FROM saas.onboarding_dispatch_outbox WHERE workspace_id = ?", wid);
+                jdbc.update("UPDATE saas.cabinet_sessions SET revoked_at = clock_timestamp() WHERE workspace_id = ? AND revoked_at IS NULL", wid);
+                if (supportsAuthChallenges()) {
+                    jdbc.update("UPDATE saas.cabinet_auth_challenges SET status = 'EXPIRED' WHERE workspace_id = ? AND status IN ('PENDING', 'APPROVED')", wid);
+                }
+            } else {
+                updated += jdbc.update("""
+                        UPDATE saas.workspaces
+                        SET onboarding_completed = FALSE,
+                            first_report_sent = FALSE,
+                            paid_until = NULL,
+                            auto_renew = FALSE,
+                            status = 'TRIAL',
+                            updated_at = clock_timestamp()
+                        WHERE id = ?
+                        """, wid);
+            }
+        }
+        return updated;
+    }
 }

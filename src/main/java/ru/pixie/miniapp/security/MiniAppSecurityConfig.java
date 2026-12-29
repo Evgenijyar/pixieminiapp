@@ -43,7 +43,10 @@ public class MiniAppSecurityConfig {
                 .csrf(AbstractHttpConfigurer::disable)
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
-                        .requestMatchers("/", "/index.html", "/style.css", "/miniapp.js", "/assets/**", "/api/miniapp/auth/**").permitAll()
+                        .requestMatchers("/", "/index.html", "/style.css", "/miniapp.js", "/assets/**",
+                                "/api/miniapp/auth/**",
+                                "/api/miniapp/reports/latest/pdf",
+                                "/api/miniapp/internal/**").permitAll()
                         .requestMatchers("/api/miniapp/**").authenticated()
                         .anyRequest().permitAll()
                 )

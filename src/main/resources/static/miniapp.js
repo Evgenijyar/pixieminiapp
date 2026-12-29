@@ -683,22 +683,22 @@
     if (btn && btn.disabled) return;
     if (btn) btn.disabled = true;
     try {
-      const res = await fetch(urlOf('/api/miniapp/reports/latest/pdf'), {
-        headers: jwt ? { Authorization: 'Bearer ' + jwt } : {}
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || `HTTP ${res.status}`);
+      const info = await api('/api/miniapp/reports/latest/download-url', { method: 'POST' });
+      const dlUrl = info && info.url;
+      const fileName = (info && info.fileName) || 'Pixie_Report.pdf';
+      if (!dlUrl) throw new Error('Не удалось получить ссылку на отчёт');
+      if (tg && typeof tg.downloadFile === 'function') {
+        tg.downloadFile({ url: dlUrl, file_name: fileName }, (accepted) => {
+          if (!accepted && typeof tg.openLink === 'function') {
+            tg.openLink(dlUrl);
+          }
+        });
+      } else if (tg && typeof tg.openLink === 'function') {
+        tg.openLink(dlUrl);
+      } else {
+        window.open(dlUrl, '_blank', 'noopener');
       }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'Pixie_Report.pdf';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      toast('Открываю PDF-отчёт…');
     } catch (e) { toast(e.message); }
     finally { if (btn) btn.disabled = false; }
   }
