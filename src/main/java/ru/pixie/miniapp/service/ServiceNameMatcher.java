@@ -36,7 +36,7 @@ public final class ServiceNameMatcher {
 
     private static final Pattern NON_WORD = Pattern.compile("[^a-zа-я0-9/]+");
     private static final Pattern MINZDRAV_CODE = Pattern.compile(
-            "^\\s*[aаbв]\\d{2}\\.\\d{2}\\.\\d{3}(?:\\.\\d{3})?\\.?\\s*",
+            "^\\s*\\(?[aаbв]\\d{2}\\.\\d{2}\\.\\d{3}(?:\\.\\d{2,3})?\\.?\\)?\\s*",
             Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE
     );
     private static final Pattern LEGAL_DISCLAIMER_PARENS = Pattern.compile(
@@ -44,6 +44,25 @@ public final class ServiceNameMatcher {
             Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE
     );
     private static final Pattern NUMERIC_PRICE_TOKEN = Pattern.compile("\\d{3,5}");
+    private static final Pattern PER_UNIT_PATTERN = Pattern.compile(
+            "(?U)(?:\\b1\\s*(?:ед|шт|лини|всп|элемент)|за\\s+(?:1\\s*)?(?:ед|всп|шт|очаг)|\\bединиц[а-я]*\\b|вспышк)"
+    );
+    private static final Pattern SUBSCRIPTION_PATTERN = Pattern.compile(
+            "(?U)(?:абонемент|\\bкурс[а-я]*\\b|\\b(?:[3-9]|1[0-9]|20)\\s*(?:процедур|сеанс|посещ))"
+    );
+    private static final Pattern SET_WORD_PATTERN = Pattern.compile("(?U)\\bсет\\b");
+
+    /**
+     * Master-grade-only words stripped when deduplicating the same service across master grades in {@link #rankOwnServices}.
+     * Deliberately NEVER strips hair-removal methods (воск/шугаринг/лазер), gender, zones, quantities, or promo/weekday words.
+     */
+    private static final Set<String> GRADE_DEDUP_WORDS = Set.of(
+            "мастер", "мастера", "топ", "top", "pro", "про", "профи", "vip", "вип", "expert", "эксперт",
+            "basic", "базовый", "барбер", "барбера", "barber", "стилист", "стилиста", "бренд",
+            "старший", "старшего", "ведущий", "ведущего", "основатель", "основателя",
+            "стажер", "стажера", "юниор", "junior", "младший", "младшего", "высшей", "категории", "категория",
+            "от", "у"
+    );
 
     private static final Set<String> STOP_WORDS = Set.of(
             "воск", "шугаринг", "сахар", "лазер", "лазерн", "эпиляция", "депиляция", "ваксинг",
@@ -121,7 +140,7 @@ public final class ServiceNameMatcher {
         COSM_ZONES.put("CHIN", List.of("подбород"));
         COSM_ZONES.put("CHEEKS", List.of("щек", "щёк", "скул", "брыл"));
         COSM_ZONES.put("NOSE", List.of("нос"));
-        COSM_ZONES.put("FOREHEAD", List.of("лоб", "межбров"));
+        COSM_ZONES.put("FOREHEAD", List.of("лоб", "лба", "лбу", "межбров"));
         COSM_ZONES.put("BACK", List.of("спин"));
         COSM_ZONES.put("BELLY", List.of("живот"));
         COSM_ZONES.put("GLUTES", List.of("ягодиц"));
@@ -193,7 +212,9 @@ public final class ServiceNameMatcher {
         for (ScoredCandidate sc : pool) {
             if (sc.score() > maxScore) maxScore = sc.score();
         }
-        double threshold = maxScore - 0.06;
+        // Keep exact normalized matches (~1.0) protected from being overridden by lower-scoring grade tie-breaks
+        double band = maxScore >= 0.99 ? 0.01 : 0.06;
+        double threshold = maxScore - band;
         ScoredCandidate best = null;
         for (ScoredCandidate sc : pool) {
             if (sc.score() < threshold) continue;
@@ -209,7 +230,8 @@ public final class ServiceNameMatcher {
 
     /**
      * Ranks own salon services by the number of competitors with confirmed matches via {@link #findBestMatchWithFallback}.
-     * Deduplicates identical service names repeated across master grades (preferring BASE grade + highest match count).
+     * Deduplicates identical service names repeated across master grades (preferring BASE grade + highest match count),
+     * while strictly preserving distinct methods (wax vs sugaring vs laser), tiers (S/M/L), quantities, volumes (1.5D vs 5D), and genders.
      */
     public static List<RankedService> rankOwnServices(
             List<Candidate> ownServices,
@@ -217,44 +239,47 @@ public final class ServiceNameMatcher {
             Set<String> anchorCodes
     ) {
         if (ownServices == null || ownServices.isEmpty()) return List.of();
+        Map<Long, List<Candidate>> validCompAll = new LinkedHashMap<>();
         Map<Long, Map<String, List<Candidate>>> compByCanonical = new HashMap<>();
         if (compServicesByCompId != null) {
             for (var e : compServicesByCompId.entrySet()) {
+                List<Candidate> valid = new ArrayList<>();
                 Map<String, List<Candidate>> cm = new HashMap<>();
-                for (Candidate c : e.getValue()) {
-                    if (c.canonicalCode() != null && !c.canonicalCode().isBlank()) {
-                        cm.computeIfAbsent(c.canonicalCode(), k -> new ArrayList<>()).add(c);
+                if (e.getValue() != null) {
+                    for (Candidate c : e.getValue()) {
+                        if (c == null || c.name() == null || c.name().isBlank()) continue;
+                        if (c.price() == null || c.price() <= 0) continue;
+                        valid.add(c);
+                        if (c.canonicalCode() != null && !c.canonicalCode().isBlank()) {
+                            cm.computeIfAbsent(c.canonicalCode(), k -> new ArrayList<>()).add(c);
+                        }
                     }
                 }
+                validCompAll.put(e.getKey(), valid);
                 compByCanonical.put(e.getKey(), cm);
             }
         }
 
-        // Deduplicate by (normalizedName + canonicalCode) keeping the best representative (highest matches, BASE grade first)
+        // Deduplicate ONLY identical services across master grades (never collapsing distinct methods, tiers, volumes, or quantities)
         Map<String, RankedService> deduped = new LinkedHashMap<>();
         for (Candidate own : ownServices) {
             if (own == null || own.name() == null || own.name().isBlank()) continue;
             if (own.price() == null || own.price() <= 0) continue;
 
             Map<Long, Candidate> matchedMap = new LinkedHashMap<>();
-            if (compServicesByCompId != null) {
-                for (var e : compServicesByCompId.entrySet()) {
-                    long cid = e.getKey();
-                    List<Candidate> ccPool = (own.canonicalCode() != null && !own.canonicalCode().isBlank())
-                            ? compByCanonical.getOrDefault(cid, Map.of()).get(own.canonicalCode())
-                            : null;
-                    Optional<Candidate> best = findBestMatchWithFallback(own, ccPool, e.getValue());
-                    best.ifPresent(c -> matchedMap.put(cid, c));
-                }
+            for (var e : validCompAll.entrySet()) {
+                long cid = e.getKey();
+                List<Candidate> ccPool = (own.canonicalCode() != null && !own.canonicalCode().isBlank())
+                        ? compByCanonical.getOrDefault(cid, Map.of()).get(own.canonicalCode())
+                        : null;
+                Optional<Candidate> best = findBestMatchWithFallback(own, ccPool, e.getValue());
+                best.ifPresent(c -> matchedMap.put(cid, c));
             }
             boolean isAnchor = anchorCodes != null && own.canonicalCode() != null && anchorCodes.contains(own.canonicalCode());
             int grade = extractMasterGrade(own.name(), own.category());
             RankedService rs = new RankedService(own, matchedMap.size(), matchedMap, isAnchor, grade);
 
-            String baseNorm = normalizeText(own.name());
-            String stripped = stripStopWords(baseNorm);
-            String dedupTitle = stripped.isEmpty() ? baseNorm : stripped;
-            String normKey = dedupTitle + "|" + (own.canonicalCode() == null ? "" : own.canonicalCode());
+            String normKey = dedupServiceKey(own);
             RankedService prev = deduped.get(normKey);
             if (prev == null
                     || rs.matchedCompsCount() > prev.matchedCompsCount()
@@ -270,6 +295,26 @@ public final class ServiceNameMatcher {
                 .thenComparingInt(r -> gradePreferenceOrder(r.gradeTier()))
                 .thenComparing(r -> r.service().name()));
         return out;
+    }
+
+    /**
+     * Builds a grade-invariant deduplication key for a salon's own services.
+     * Strips ONLY explicit master-grade tokens while preserving all numbers (1.5D, 300 линий, S/M/L),
+     * epilation methods (воск/шугаринг/лазер), gender markers, and canonical_code.
+     */
+    public static String dedupServiceKey(Candidate own) {
+        if (own == null) return "";
+        String baseNorm = normalizeText(own.name());
+        StringBuilder sb = new StringBuilder();
+        for (String tok : baseNorm.split(" ")) {
+            if (tok.isEmpty()) continue;
+            if (GRADE_DEDUP_WORDS.contains(tok)) continue;
+            if (!sb.isEmpty()) sb.append(' ');
+            sb.append(tok);
+        }
+        String keyTitle = sb.isEmpty() ? baseNorm : sb.toString();
+        String cc = own.canonicalCode() == null ? "" : own.canonicalCode();
+        return keyTitle + "|" + cc;
     }
 
     /**
@@ -302,7 +347,7 @@ public final class ServiceNameMatcher {
             Set<Long> usedIds
     ) {
         Set<String> usedCodes = new HashSet<>();
-        // Pass 1: one best service per distinct canonical_code
+        // Pass 1: one best service per distinct classified canonical_code (so unclassified rows don't crowd out distinct directions)
         for (RankedService r : bucket) {
             if (selected.size() >= limit) break;
             if (usedIds.contains(r.service().id())) continue;
@@ -312,12 +357,9 @@ public final class ServiceNameMatcher {
                     selected.add(r);
                     usedIds.add(r.service().id());
                 }
-            } else {
-                selected.add(r);
-                usedIds.add(r.service().id());
             }
         }
-        // Pass 2: fill remaining slots with next highest-matched services in this bucket
+        // Pass 2: fill remaining slots with next highest-matched services in this bucket (including unclassified)
         if (selected.size() < limit) {
             for (RankedService r : bucket) {
                 if (selected.size() >= limit) break;
@@ -331,31 +373,58 @@ public final class ServiceNameMatcher {
     /**
      * Extracts master qualification tier from service name + category:
      * 1 = JUNIOR, 2 = BASE, 3 = SENIOR, 4 = TOP, 0 = UNKNOWN.
+     * Guards against product/procedure words like "глянцевый топ", "базовое покрытие", "профилактика", "мастер-класс", "премиум уход".
      */
     public static int extractMasterGrade(String name, String category) {
-        int gName = extractGradeFromText(name);
+        int gName = extractGradeFromText(name, false);
         if (gName > 0) return gName;
-        return extractGradeFromText(category);
+        return extractGradeFromText(category, true);
     }
 
-    private static int extractGradeFromText(String raw) {
+    private static int extractGradeFromText(String raw, boolean isCategory) {
         if (raw == null || raw.isBlank()) return 0;
-        String padded = " " + normalizeText(raw) + " ";
-        if (padded.contains(" стажер") || padded.contains(" юниор") || padded.contains(" junior")
-                || padded.contains(" начинающ") || padded.contains(" младш")) {
+        String norm = normalizeText(raw);
+        if (norm.isEmpty()) return 0;
+        String padded = " " + norm + " ";
+        // Exclude non-grade phrases (product/procedure names)
+        String safe = padded
+                .replace("мастер класс", " ")
+                .replace("профилактик", " ")
+                .replace("базов покрыт", " ")
+                .replace("базовое покрыт", " ")
+                .replace("базовый уход", " ")
+                .replace("топов покрыт", " ")
+                .replace("топовое покрыт", " ")
+                .replace("глянцев топ", " ")
+                .replace("матов топ", " ")
+                .replace("премиум уход", " ")
+                .replace("премиум брить", " ")
+                .replace("премиум массаж", " ");
+        boolean hasRole = safe.contains(" мастер") || safe.contains(" барбер") || safe.contains(" barber")
+                || safe.contains(" стилист") || safe.contains(" специалист") || safe.contains(" врач")
+                || safe.contains(" косметолог") || safe.contains(" бровист") || safe.contains(" лешмейкер")
+                || safe.contains(" директор");
+
+        if (safe.contains(" стажер") || safe.contains(" юниор") || safe.contains(" junior")
+                || safe.contains(" начинающ") || safe.contains(" младш")) {
             return 1;
         }
-        if (padded.contains(" топ ") || padded.contains(" top ") || padded.contains(" vip ") || padded.contains(" вип ")
-                || padded.contains(" бренд") || padded.contains(" основател") || padded.contains(" эксперт")
-                || padded.contains(" expert") || padded.contains(" премиум") || padded.contains(" арт директор")) {
+        if (safe.contains(" бренд") || safe.contains(" основател") || safe.contains(" арт директор")) {
             return 4;
         }
-        if (padded.contains(" старш") || padded.contains(" ведущ") || padded.contains(" про ")
-                || padded.contains(" pro ") || padded.contains(" профи") || padded.contains(" высш")) {
+        if ((hasRole || isCategory) && (safe.contains(" топ ") || safe.contains(" top ")
+                || safe.contains(" vip ") || safe.contains(" вип ")
+                || safe.contains(" эксперт") || safe.contains(" expert") || safe.contains(" премиум"))) {
+            return 4;
+        }
+        if (safe.contains(" старш") || safe.contains(" ведущ") || safe.contains(" высш")) {
             return 3;
         }
-        if (padded.contains(" мастер") || padded.contains(" барбер") || padded.contains(" barber")
-                || padded.contains(" стилист") || padded.contains(" basic") || padded.contains(" базов")) {
+        if ((hasRole || isCategory) && (safe.contains(" про ") || safe.contains(" pro ") || safe.contains(" профи "))) {
+            return 3;
+        }
+        if (safe.contains(" мастер") || safe.contains(" барбер") || safe.contains(" barber")
+                || safe.contains(" стилист") || (isCategory && (safe.contains(" basic") || safe.contains(" базов")))) {
             return 2;
         }
         return 0;
@@ -521,7 +590,15 @@ public final class ServiceNameMatcher {
         int tierA = extractComplexTier(rawA, na);
         int tierB = extractComplexTier(rawB, nb);
         if (tierA > 0 && tierB > 0) {
-            if (tierA == tierB) return 0.90;
+            if (tierA == tierB) {
+                if (!za.isEmpty() && !zb.isEmpty()) {
+                    long inter = za.stream().filter(zb::contains).count();
+                    long union = za.size() + zb.size() - inter;
+                    double zj = union > 0 ? (double) inter / union : 0.0;
+                    return Math.min(1.0, 0.55 * zj + 0.45 * 0.90);
+                }
+                return 0.90;
+            }
             return 0.15;
         }
 
@@ -885,17 +962,13 @@ public final class ServiceNameMatcher {
     private static boolean isPerUnit(String raw) {
         if (raw == null) return false;
         String low = raw.toLowerCase(Locale.ROOT).replace('ё', 'е');
-        return low.contains("1 ед") || low.contains("за ед") || low.contains("за 1 ед")
-                || low.contains("единиц") || low.contains("за всп") || low.contains("1 всп")
-                || low.contains("вспышк") || low.contains("1 шт") || low.contains("за шт")
-                || low.contains("за очаг") || low.contains("1 элемент") || low.contains("1 лини");
+        return PER_UNIT_PATTERN.matcher(low).find();
     }
 
     private static boolean isSubscription(String raw) {
         if (raw == null) return false;
         String low = raw.toLowerCase(Locale.ROOT).replace('ё', 'е');
-        return low.contains("абонемент") || low.contains("курс ")
-                || low.matches(".*\\b([3-9]|10)\\s*(процедур|сеанс|посещ).*");
+        return SUBSCRIPTION_PATTERN.matcher(low).find();
     }
 
     private static String extractGender(String name, String category) {
@@ -972,7 +1045,7 @@ public final class ServiceNameMatcher {
             s = s.replaceAll("придание формы и окантовка[а-я ]*", "");
         }
         if (buzz) {
-            s = s.replaceAll("под одну насадку|под насадку|одна насадка|1 2 насадки|под машинку|машинкой|под 0|под ноль", "стрижка под насадку");
+            s = s.replaceAll("под одну насадку|под насадку|одна насадка|1 2 насадки|под машинку|машинкой|под 0|под ноль", "под насадку");
             if (!s.contains("стрижк")) s = "стрижка " + s;
         }
         if (combo) {
@@ -1032,6 +1105,11 @@ public final class ServiceNameMatcher {
                 }
             }
         }
+        if ((norm.contains("лобок") || norm.contains("лобк")) && !norm.contains("межбров")
+                && !(" " + norm + " ").contains(" лоб ") && !norm.contains("лба") && !norm.contains("лбу")) {
+            out.remove("FOREHEAD");
+            out.add("INTIMATE");
+        }
         return out;
     }
 
@@ -1059,8 +1137,8 @@ public final class ServiceNameMatcher {
                 .replaceAll("(?U)\\bуз\\b", "ультразвуковая")
                 .replaceAll("(?U)\\bединиц[а-я]*\\b", "ед")
                 .replaceAll("плазмотерап[а-я]*|плазмолифт[а-я]*", "плазма")
-                .replaceAll("мануальн[а-я]*|ручн[а-я]*", "механическая")
-                .replaceAll("многоигольчат[а-я]*|игольчат[а-я]*", "микроигольчатый")
+                .replaceAll("(?U)\\b(?:мануальн[а-я]*|ручн[а-я]*)\\b", "механическая")
+                .replaceAll("(?U)\\b(?:микро|много)?игольчат[а-я]*\\b", "микроигольчатый")
                 .replaceAll("коллагеностимуляц[а-я]*", "коллагенотерапия")
                 .replaceAll("\\s+", " ").trim();
     }
@@ -1110,7 +1188,7 @@ public final class ServiceNameMatcher {
     }
 
     private static boolean isComplex(String raw, String norm) {
-        return (raw != null && raw.contains("+")) || norm.contains("комплекс") || norm.contains("сет");
+        return (raw != null && raw.contains("+")) || norm.contains("комплекс") || SET_WORD_PATTERN.matcher(norm).find();
     }
 
     private static boolean hasNonEpilBodyKeywords(String name, String category) {
@@ -1123,8 +1201,12 @@ public final class ServiceNameMatcher {
 
     private static int extractComplexTier(String raw, String norm) {
         if (!isComplex(raw, norm)) return 0;
-        // Strip zone count like "1 зона" / "2 зоны" / "3 зоны" so it is NEVER confused with Complex Tier 1/2/3!
-        String cleaned = norm.replaceAll("(?U)\\b[1-3]\\s+зон[а-я]*\\b", " ");
+        // Strip zone/session counts like "1 зона", "2-3 зоны", "1 сеанс", and "мини бикини" so they are NEVER confused with Complex Tier 1/2/3!
+        String cleaned = norm
+                .replaceAll("(?U)\\b[1-3](?:\\s+[1-3])?\\s+зон[а-я]*\\b", " ")
+                .replaceAll("(?U)\\b[1-3]\\s+(?:сеанс|процедур)[а-я]*\\b", " ")
+                .replaceAll("(?U)\\bмини\\s+бикини\\b", "бикини")
+                .replaceAll("\\s+", " ").trim();
         String padded = " " + cleaned + " ";
         if (padded.contains(" s ") || padded.contains(" мини") || padded.contains(" 1 ") || cleaned.endsWith(" 1") || cleaned.endsWith(" s")) return 1;
         if (padded.contains(" m ") || padded.contains(" стандарт") || padded.contains(" 2 ") || cleaned.endsWith(" 2") || cleaned.endsWith(" m")) return 2;
@@ -1215,6 +1297,7 @@ public final class ServiceNameMatcher {
     }
 
     private static double charBigramDice(String a, String b) {
+        if (a.isEmpty() || b.isEmpty()) return 0.0;
         if (a.length() < 2 || b.length() < 2) return a.equals(b) ? 1.0 : 0.0;
         Set<String> ba = new HashSet<>();
         for (int i = 0; i < a.length() - 1; i++) ba.add(a.substring(i, i + 2));
