@@ -1,5 +1,6 @@
 package ru.pixie.miniapp.service;
 
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -19,6 +20,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Durable outbox dispatcher that reliably delivers signed {@code onboarding-complete} webhooks
@@ -39,7 +43,28 @@ public class OnboardingWebhookDispatcher {
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(8))
             .build();
+    private final ExecutorService dispatchExecutor = Executors.newFixedThreadPool(4, r -> {
+        Thread t = new Thread(r, "miniapp-webhook-dispatch");
+        t.setDaemon(true);
+        return t;
+    });
     private volatile Boolean outboxTableExists;
+
+    @PreDestroy
+    public void shutdown() {
+        dispatchExecutor.shutdown();
+        try {
+            if (!dispatchExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
+                dispatchExecutor.shutdownNow();
+            }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            dispatchExecutor.shutdownNow();
+        }
+        try {
+            http.close();
+        } catch (Exception ignored) {}
+    }
 
     public OnboardingWebhookDispatcher(
             JdbcTemplate jdbc,
@@ -52,16 +77,18 @@ public class OnboardingWebhookDispatcher {
     }
 
     private boolean hasOutboxTable() {
-        Boolean v = outboxTableExists;
-        if (v == null) {
+        if (Boolean.TRUE.equals(outboxTableExists)) return true;
+        try {
             Integer cnt = jdbc.queryForObject("""
                     SELECT COUNT(*) FROM information_schema.tables
                     WHERE table_schema = 'saas' AND table_name = 'onboarding_dispatch_outbox'
                     """, Integer.class);
-            v = cnt != null && cnt > 0;
-            outboxTableExists = v;
+            boolean ok = cnt != null && cnt > 0;
+            if (ok) outboxTableExists = true;
+            return ok;
+        } catch (Exception ex) {
+            return false;
         }
-        return v;
     }
 
     public void enqueueAndDispatchAsync(String eventId, long workspaceId, Map<String, Object> payload) {
@@ -73,16 +100,16 @@ public class OnboardingWebhookDispatcher {
         }
 
         if (!hasOutboxTable()) {
-            Runnable fire = () -> Thread.startVirtualThread(() -> sendOnceBestEffort(eventId, json));
+            Runnable fire = () -> dispatchExecutor.submit(() -> sendOnceBestEffort(eventId, json));
             runAfterCommitOrNow(fire);
             return;
         }
 
-        // Insert with an initial 30s lease so the 10s sweeper won't race with the immediate afterCommit dispatch
-        Timestamp leaseUntil = Timestamp.from(Instant.now().plusSeconds(30));
+        // Insert with an initial 45s lease so the 10s sweeper won't race with the immediate afterCommit dispatch
+        Timestamp leaseUntil = Timestamp.from(Instant.now().plusSeconds(45));
         int inserted = jdbc.update("""
                 INSERT INTO saas.onboarding_dispatch_outbox (event_id, workspace_id, payload_json, status, attempts, next_retry_at)
-                VALUES (?, ?, ?::jsonb, 'PENDING', 0, ?)
+                VALUES (?, ?, ?::jsonb, 'PENDING', 1, ?)
                 ON CONFLICT (event_id) DO NOTHING
                 """, eventId, workspaceId, json, leaseUntil);
         if (inserted == 0) {
@@ -90,7 +117,7 @@ public class OnboardingWebhookDispatcher {
             return;
         }
 
-        runAfterCommitOrNow(() -> Thread.startVirtualThread(() -> deliverRow(eventId, json, 0)));
+        runAfterCommitOrNow(() -> dispatchExecutor.submit(() -> deliverRow(eventId, workspaceId, json, 1)));
     }
 
     private static void runAfterCommitOrNow(Runnable task) {
@@ -111,35 +138,36 @@ public class OnboardingWebhookDispatcher {
         if (lineflowBaseUrl.isEmpty() || !hasOutboxTable()) return;
         List<Map<String, Object>> claimed;
         try {
-            // Atomically claim due rows with a 60s lease so concurrent sweeps never double-deliver
+            // Atomically claim due rows with a 180s lease + atomic attempts increment so crashes never retry infinitely
             claimed = jdbc.queryForList("""
                     UPDATE saas.onboarding_dispatch_outbox
-                    SET next_retry_at = clock_timestamp() + INTERVAL '60 seconds'
+                    SET attempts = attempts + 1,
+                        next_retry_at = clock_timestamp() + INTERVAL '180 seconds'
                     WHERE event_id IN (
                         SELECT event_id
                         FROM saas.onboarding_dispatch_outbox
                         WHERE status = 'PENDING' AND next_retry_at <= clock_timestamp()
                         ORDER BY created_at ASC
-                        LIMIT 10
+                        LIMIT 5
                         FOR UPDATE SKIP LOCKED
                     )
-                    RETURNING event_id, payload_json::text AS payload_text, attempts
+                    RETURNING event_id, workspace_id, payload_json::text AS payload_text, attempts
                     """);
         } catch (Exception ex) {
-            log.debug("Onboarding outbox sweep skipped: {}", ex.getMessage());
+            log.warn("Onboarding outbox sweep failed: {}", ex.getMessage());
             return;
         }
         for (Map<String, Object> row : claimed) {
             String eventId = String.valueOf(row.get("event_id"));
+            long wsId = row.get("workspace_id") instanceof Number n ? n.longValue() : 0L;
             String json = String.valueOf(row.get("payload_text"));
-            int attempts = row.get("attempts") instanceof Number n ? n.intValue() : 0;
-            deliverRow(eventId, json, attempts);
+            int currentAttempt = row.get("attempts") instanceof Number n ? n.intValue() : 1;
+            deliverRow(eventId, wsId, json, currentAttempt);
         }
     }
 
-    private void deliverRow(String eventId, String json, int prevAttempts) {
+    private void deliverRow(String eventId, long workspaceId, String json, int currentAttempt) {
         if (lineflowBaseUrl.isEmpty()) return;
-        int nextAttempt = prevAttempts + 1;
         String url = lineflowBaseUrl + "/api/webhooks/pixie-miniapp/onboarding-complete";
         try {
             HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create(url))
@@ -155,19 +183,19 @@ public class OnboardingWebhookDispatcher {
                         UPDATE saas.onboarding_dispatch_outbox
                         SET status = 'SENT', attempts = ?, sent_at = clock_timestamp(), last_error = NULL
                         WHERE event_id = ?
-                        """, nextAttempt, eventId);
+                        """, currentAttempt, eventId);
                 log.info("Delivered onboarding-complete webhook {} to LineFlow (HTTP {})", eventId, resp.statusCode());
                 return;
             }
-            recordFailure(eventId, nextAttempt, "HTTP " + resp.statusCode() + ": " + truncate(resp.body(), 240));
+            recordFailure(eventId, workspaceId, currentAttempt, "HTTP " + resp.statusCode() + ": " + truncate(resp.body(), 240));
         } catch (Exception ex) {
-            recordFailure(eventId, nextAttempt, ex.getClass().getSimpleName() + ": " + truncate(ex.getMessage(), 240));
+            recordFailure(eventId, workspaceId, currentAttempt, ex.getClass().getSimpleName() + ": " + truncate(ex.getMessage(), 240));
         }
     }
 
-    private void recordFailure(String eventId, int attempts, String err) {
+    private void recordFailure(String eventId, long workspaceId, int attempts, String err) {
         boolean dead = attempts >= MAX_ATTEMPTS;
-        long backoffSec = Math.min(300L, 10L * (1L << Math.min(attempts - 1, 5)));
+        long backoffSec = Math.min(300L, 10L * (1L << Math.min(Math.max(0, attempts - 1), 5)));
         Timestamp nextRetry = Timestamp.from(Instant.now().plusSeconds(backoffSec));
         try {
             jdbc.update("""
@@ -175,7 +203,16 @@ public class OnboardingWebhookDispatcher {
                     SET status = ?, attempts = ?, last_error = ?, next_retry_at = ?
                     WHERE event_id = ?
                     """, dead ? "FAILED" : "PENDING", attempts, err, nextRetry, eventId);
-        } catch (Exception ignored) {}
+            if (dead && workspaceId > 0) {
+                jdbc.update("""
+                        UPDATE saas.workspaces
+                        SET first_report_status = 'FAILED', updated_at = clock_timestamp()
+                        WHERE id = ? AND first_report_status = 'QUEUED'
+                        """, workspaceId);
+            }
+        } catch (Exception ex) {
+            log.warn("Failed recording outbox failure for {}: {}", eventId, ex.getMessage());
+        }
         log.warn("Failed delivering onboarding webhook {} (attempt {}/{}): {}", eventId, attempts, MAX_ATTEMPTS, err);
     }
 

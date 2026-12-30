@@ -71,33 +71,49 @@ public class MiniAppService {
     }
 
     private boolean supportsWsV30() {
-        Boolean v = hasWsV30Cols;
-        if (v == null) { v = probeColumn("workspaces", "first_report_status"); hasWsV30Cols = v; }
-        return v;
+        if (Boolean.TRUE.equals(hasWsV30Cols)) return true;
+        boolean ok = probeColumn("workspaces", "first_report_status");
+        if (ok) hasWsV30Cols = true;
+        return ok;
     }
 
     private boolean supportsOwnServiceId() {
-        Boolean v = hasOwnServiceIdCol;
-        if (v == null) { v = probeColumn("tracked_services", "own_service_id"); hasOwnServiceIdCol = v; }
-        return v;
+        if (Boolean.TRUE.equals(hasOwnServiceIdCol)) return true;
+        boolean ok = probeColumn("tracked_services", "own_service_id");
+        if (ok) hasOwnServiceIdCol = true;
+        return ok;
     }
 
     private boolean supportsNotifTimezone() {
-        Boolean v = hasNotifTimezoneCol;
-        if (v == null) { v = probeColumn("notification_settings", "timezone"); hasNotifTimezoneCol = v; }
-        return v;
+        if (Boolean.TRUE.equals(hasNotifTimezoneCol)) return true;
+        boolean ok = probeColumn("notification_settings", "timezone");
+        if (ok) hasNotifTimezoneCol = true;
+        return ok;
     }
 
     private boolean supportsRecipientTgChat() {
-        Boolean v = hasRecipientTgChatCol;
-        if (v == null) { v = probeColumn("workspace_recipients", "telegram_chat_id"); hasRecipientTgChatCol = v; }
-        return v;
+        if (Boolean.TRUE.equals(hasRecipientTgChatCol)) return true;
+        boolean ok = probeColumn("workspace_recipients", "telegram_chat_id");
+        if (ok) hasRecipientTgChatCol = true;
+        return ok;
     }
 
     private boolean supportsAuthChallenges() {
-        Boolean v = hasAuthChallengesTable;
-        if (v == null) { v = probeTable("cabinet_auth_challenges"); hasAuthChallengesTable = v; }
-        return v;
+        if (Boolean.TRUE.equals(hasAuthChallengesTable)) return true;
+        boolean ok = probeTable("cabinet_auth_challenges");
+        if (ok) hasAuthChallengesTable = true;
+        return ok;
+    }
+
+    private static String escapeLike(String raw) {
+        return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+    }
+
+    private void markManualServicesSaved(long workspaceId) {
+        if (manualServicesSavedWs.size() > 5_000) {
+            manualServicesSavedWs.clear();
+        }
+        manualServicesSavedWs.add(workspaceId);
     }
 
     public record PlanInfo(
@@ -117,12 +133,20 @@ public class MiniAppService {
             new PlanInfo("horizon", "Горизонт", "Каждый день · 10 конкурентов · 25 услуг", 4750, 10, 25, true, "/assets/pixie/pixie_tier3_advisor.png")
     );
 
-    public static PlanInfo resolvePlan(String code) {
-        if (code == null || code.isBlank()) return PLANS.get(1);
+    public static PlanInfo findExactPlan(String code) {
+        if (code == null || code.isBlank()) return null;
         String c = code.trim().toLowerCase(Locale.ROOT);
         for (PlanInfo p : PLANS) {
             if (p.code().equals(c)) return p;
         }
+        return null;
+    }
+
+    public static PlanInfo resolvePlan(String code) {
+        if (code == null || code.isBlank()) return PLANS.get(1);
+        PlanInfo exact = findExactPlan(code);
+        if (exact != null) return exact;
+        String c = code.trim().toLowerCase(Locale.ROOT);
         if (c.contains("espresso") || c.contains("intern") || c.contains("start")) return PLANS.get(0);
         if (c.contains("cold") || c.contains("advisor") || c.contains("pro")) return PLANS.get(2);
         return PLANS.get(1);
@@ -201,21 +225,28 @@ public class MiniAppService {
         String salonName = String.valueOf(salons.get(0).get("name"));
         String city = String.valueOf(salons.get(0).get("city"));
 
+        // Serialize concurrent launches for the same companyId / telegramUserId to prevent duplicate workspace split-brain
+        jdbc.execute("SELECT pg_advisory_xact_lock(" + (41_000_000_000L + companyId) + ")");
+        if (tgUserId != null && tgUserId > 0) {
+            jdbc.execute("SELECT pg_advisory_xact_lock(" + (42_000_000_000L + tgUserId) + ")");
+        }
+
         String uname = tgUserId != null ? "tg_" + tgUserId : "salon_" + companyId;
-        String safeTg = !cleanUsername(tgUsername).isEmpty() ? cleanUsername(tgUsername) : "owner_" + companyId;
+        String realTgUsername = cleanUsername(tgUsername);
+        String safeTg = !realTgUsername.isEmpty() ? realTgUsername : "";
         String safeName = (displayName != null && !displayName.isBlank()) ? displayName.trim() : salonName;
 
         Long uid = tgUserId != null
-                ? jdbc.query("SELECT id FROM saas.users WHERE telegram_chat_id = ? OR username = ? LIMIT 1",
+                ? jdbc.query("SELECT id FROM saas.users WHERE telegram_chat_id = ? OR username = ? ORDER BY id ASC LIMIT 1",
                         rs -> rs.next() ? rs.getLong("id") : null, tgUserId, uname)
-                : jdbc.query("SELECT id FROM saas.users WHERE username = ? LIMIT 1",
+                : jdbc.query("SELECT id FROM saas.users WHERE username = ? ORDER BY id ASC LIMIT 1",
                         rs -> rs.next() ? rs.getLong("id") : null, uname);
         if (uid == null) {
             uid = jdbc.queryForObject("""
                     INSERT INTO saas.users (username, full_name, password_hash, role, is_active, telegram_chat_id, telegram_username, last_login_at)
-                    VALUES (?, ?, 'TELEGRAM_MINIAPP', 'CLIENT', true, ?, ?, clock_timestamp())
+                    VALUES (?, ?, 'TELEGRAM_MINIAPP', 'CLIENT', true, ?, NULLIF(?, ''), clock_timestamp())
                     RETURNING id
-                    """, Long.class, uname, safeName, tgUserId, safeTg);
+                    """, Long.class, uname, safeName, tgUserId, realTgUsername);
         } else {
             jdbc.update("""
                     UPDATE saas.users
@@ -225,18 +256,28 @@ public class MiniAppService {
                         full_name = COALESCE(NULLIF(?, ''), full_name),
                         updated_at = clock_timestamp()
                     WHERE id = ?
-                    """, tgUserId, cleanUsername(tgUsername), safeName, uid);
+                    """, tgUserId, realTgUsername, safeName, uid);
         }
 
         PlanInfo plan = (paidTariffCode != null && !paidTariffCode.isBlank())
                 ? resolvePlan(paidTariffCode) : PLANS.get(1);
 
-        List<Map<String, Object>> existingWs = jdbc.query(
-                "SELECT id, COALESCE(onboarding_completed, false) AS onb FROM saas.workspaces WHERE company_id = ? ORDER BY id ASC LIMIT 1",
+        List<Map<String, Object>> existingWs = jdbc.query("""
+                SELECT w.id, w.owner_user_id, COALESCE(w.onboarding_completed, false) AS onb, u.telegram_chat_id AS owner_tg_id
+                FROM saas.workspaces w
+                LEFT JOIN saas.users u ON u.id = w.owner_user_id
+                WHERE w.company_id = ?
+                ORDER BY w.id ASC
+                LIMIT 1
+                """,
                 (rs, i) -> {
                     Map<String, Object> m = new LinkedHashMap<>();
                     m.put("id", rs.getLong("id"));
+                    long own = rs.getLong("owner_user_id");
+                    m.put("ownerUserId", rs.wasNull() ? null : own);
                     m.put("onb", rs.getBoolean("onb"));
+                    long tg = rs.getLong("owner_tg_id");
+                    m.put("ownerTgId", rs.wasNull() ? null : tg);
                     return m;
                 },
                 companyId
@@ -265,7 +306,15 @@ public class MiniAppService {
             seedDefaults(wid, companyId, plan.compLimit(), plan.servicesLimit(), city, safeTg, tgUserId);
         } else {
             wid = ((Number) existingWs.get(0).get("id")).longValue();
+            Long existingOwnerId = existingWs.get(0).get("ownerUserId") instanceof Number n ? n.longValue() : null;
+            Long existingOwnerTgId = existingWs.get(0).get("ownerTgId") instanceof Number n ? n.longValue() : null;
             boolean alreadyOnboarded = Boolean.TRUE.equals(existingWs.get(0).get("onb"));
+            if (alreadyOnboarded && tgUserId != null && existingOwnerTgId != null && !existingOwnerTgId.equals(tgUserId)) {
+                throw new SecurityException("Кабинет этого салона уже привязан к другому Telegram-аккаунту");
+            }
+            if (tgUserId != null && existingOwnerTgId == null && (existingOwnerId == null || !existingOwnerId.equals(uid))) {
+                jdbc.update("UPDATE saas.workspaces SET owner_user_id = ?, updated_at = clock_timestamp() WHERE id = ?", uid, wid);
+            }
             // Apply paidTariffCode / paid_until ONLY during initial pre-onboarding post-payment launch
             // (prevents re-clicking a settings WebApp button from infinitely extending paid_until or undoing cancel)
             if (!alreadyOnboarded && paidTariffCode != null && !paidTariffCode.isBlank()) {
@@ -403,7 +452,8 @@ public class MiniAppService {
                 }
             }
         }
-        if (!onboardingDone && compSelCount < compLimit) {
+        // Only auto-select defaults if workspace has NO saved competitors yet (never override user's explicit partial save!)
+        if (!onboardingDone && selectedCompIds.isEmpty() && compSelCount < compLimit) {
             for (Map<String, Object> m : compCandidates.values()) {
                 if (compSelCount >= compLimit) break;
                 if (!Boolean.TRUE.equals(m.get("selected"))) {
@@ -559,7 +609,8 @@ public class MiniAppService {
                 }
             }
         }
-        if (!onboardingDone && svcSelCount < svcLimit) {
+        // Only auto-select defaults if workspace has NO saved services yet (never override user's explicit partial save!)
+        if (!onboardingDone && selectedSvcIds.isEmpty() && selectedLegacyCodes.isEmpty() && svcSelCount < svcLimit) {
             // Prefer diverse top services order (matched > 0 and distinct directions first)
             for (ServiceNameMatcher.RankedService r : diverseTop) {
                 if (svcSelCount >= svcLimit) break;
@@ -601,28 +652,42 @@ public class MiniAppService {
         Map<String, Object> ws = jdbc.queryForMap("SELECT company_id, COALESCE(city,'краснодар') AS city FROM saas.workspaces WHERE id = ?", workspaceId);
         long cid = ((Number) ws.get("company_id")).longValue();
         String city = String.valueOf(ws.get("city"));
-        String cluster = jdbc.query("""
+        List<String> clusters = jdbc.queryForList("""
                 SELECT cluster_code FROM collect.salon_services
                 WHERE company_id = ? AND is_active = TRUE AND cluster_code IS NOT NULL AND cluster_code <> 'OTHER'
-                GROUP BY cluster_code ORDER BY COUNT(*) DESC LIMIT 1
-                """, rs -> rs.next() ? rs.getString("cluster_code") : null, cid);
-        String like = "%" + q.trim().toLowerCase(Locale.ROOT) + "%";
+                GROUP BY cluster_code ORDER BY COUNT(*) DESC LIMIT 3
+                """, String.class, cid);
+        String like = "%" + escapeLike(q.trim().toLowerCase(Locale.ROOT)) + "%";
 
-        String sql = cluster != null ? """
+        String sql;
+        Object[] args;
+        if (!clusters.isEmpty()) {
+            String clIn = String.join(",", Collections.nCopies(clusters.size(), "?"));
+            sql = """
                 SELECT c.id, COALESCE(c.name, 'Салон #' || c.id) AS name, c.address, c.yandex_rating, c.two_gis_rating
                 FROM app.platform_companies c
                 WHERE LOWER(TRIM(c.city)) = LOWER(TRIM(?)) AND c.is_active = TRUE AND c.id <> ?
-                  AND (LOWER(c.name) LIKE ? OR LOWER(COALESCE(c.address,'')) LIKE ?)
-                  AND EXISTS (SELECT 1 FROM collect.salon_services s WHERE s.company_id = c.id AND s.is_active = TRUE AND s.cluster_code = ?)
-                ORDER BY COALESCE(c.yandex_review_count,0) + COALESCE(c.two_gis_review_count,0) DESC LIMIT 12
-                """ : """
-                SELECT c.id, COALESCE(c.name, 'Салон #' || c.id) AS name, c.address, c.yandex_rating, c.two_gis_rating
-                FROM app.platform_companies c
-                WHERE LOWER(TRIM(c.city)) = LOWER(TRIM(?)) AND c.is_active = TRUE AND c.id <> ?
-                  AND (LOWER(c.name) LIKE ? OR LOWER(COALESCE(c.address,'')) LIKE ?)
+                  AND (LOWER(c.name) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(c.address,'')) LIKE ? ESCAPE '\\')
+                  AND EXISTS (SELECT 1 FROM collect.salon_services s WHERE s.company_id = c.id AND s.is_active = TRUE AND s.cluster_code IN (""" + clIn + """
+                  ))
                 ORDER BY COALESCE(c.yandex_review_count,0) + COALESCE(c.two_gis_review_count,0) DESC LIMIT 12
                 """;
-        Object[] args = cluster != null ? new Object[]{city, cid, like, like, cluster} : new Object[]{city, cid, like, like};
+            args = new Object[4 + clusters.size()];
+            args[0] = city;
+            args[1] = cid;
+            args[2] = like;
+            args[3] = like;
+            for (int i = 0; i < clusters.size(); i++) args[4 + i] = clusters.get(i);
+        } else {
+            sql = """
+                SELECT c.id, COALESCE(c.name, 'Салон #' || c.id) AS name, c.address, c.yandex_rating, c.two_gis_rating
+                FROM app.platform_companies c
+                WHERE LOWER(TRIM(c.city)) = LOWER(TRIM(?)) AND c.is_active = TRUE AND c.id <> ?
+                  AND (LOWER(c.name) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(c.address,'')) LIKE ? ESCAPE '\\')
+                ORDER BY COALESCE(c.yandex_review_count,0) + COALESCE(c.two_gis_review_count,0) DESC LIMIT 12
+                """;
+            args = new Object[]{city, cid, like, like};
+        }
         return jdbc.query(sql, (rs, i) -> {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("companyId", rs.getLong("id"));
@@ -638,7 +703,7 @@ public class MiniAppService {
     public List<Map<String, Object>> searchOwnServices(long workspaceId, String q) {
         if (q == null || q.trim().length() < 2) return List.of();
         long cid = jdbc.queryForObject("SELECT company_id FROM saas.workspaces WHERE id = ?", Long.class, workspaceId);
-        String like = "%" + q.trim().toLowerCase(Locale.ROOT) + "%";
+        String like = "%" + escapeLike(q.trim().toLowerCase(Locale.ROOT)) + "%";
         return jdbc.query("""
                 SELECT id, name, canonical_code,
                        """ + MID_PRICE_SQL + """
@@ -646,7 +711,7 @@ public class MiniAppService {
                 FROM collect.salon_services
                 WHERE company_id = ? AND is_active = TRUE
                   AND (COALESCE(price_min, 0) > 0 OR COALESCE(price_max, 0) > 0)
-                  AND LOWER(name) LIKE ?
+                  AND LOWER(name) LIKE ? ESCAPE '\\'
                 ORDER BY id ASC
                 LIMIT 20
                 """, (rs, i) -> {
@@ -741,7 +806,7 @@ public class MiniAppService {
                         long id = Long.parseLong(t.substring(SVC_ROW_PREFIX.length()));
                         if (id > 0 && !cleanIds.contains(id)) cleanIds.add(id);
                     } catch (NumberFormatException ignored) {}
-                } else if (!pureCodes.contains(t)) {
+                } else if (t.length() <= 80 && !pureCodes.contains(t)) {
                     pureCodes.add(t);
                 }
             }
@@ -783,7 +848,7 @@ public class MiniAppService {
                             """, workspaceId, rowKey, title, ord++);
                 }
             }
-            manualServicesSavedWs.add(workspaceId);
+            markManualServicesSaved(workspaceId);
             return getState(workspaceId);
         }
 
@@ -804,6 +869,7 @@ public class MiniAppService {
                     VALUES (?, ?, ?, ?, true)
                     """, workspaceId, code, title, ord++);
         }
+        markManualServicesSaved(workspaceId);
         return getState(workspaceId);
     }
 
@@ -874,12 +940,13 @@ public class MiniAppService {
         }
 
         if (wasAlreadyOnboarded && ("QUEUED".equals(prevReportStatus) || "GENERATING".equals(prevReportStatus) || "READY".equals(prevReportStatus))) {
-            // Idempotent return on double-tap / retry — do NOT emit duplicate webhook or second PDF
+            // Idempotent return on double-tap / retry — do NOT emit duplicate webhook or expire active 6-digit code
             Map<String, Object> state = getState(workspaceId);
             Map<String, Object> resp = new LinkedHashMap<>(state);
-            resp.put("cabinetAccess", issueCabinetAuthAccess(principal.userId(), workspaceId, principal.telegramUserId()));
+            resp.put("cabinetAccess", reuseOrIssueCabinetAuthAccess(principal.userId(), workspaceId, principal.telegramUserId()));
             return resp;
         }
+        manualServicesSavedWs.remove(workspaceId);
 
         if (wsV30) {
             jdbc.update("""
@@ -933,6 +1000,7 @@ public class MiniAppService {
 
     @Transactional
     public Map<String, Object> resetOnboarding(long workspaceId) {
+        manualServicesSavedWs.remove(workspaceId);
         if (supportsWsV30()) {
             jdbc.update("""
                     UPDATE saas.workspaces
@@ -955,6 +1023,29 @@ public class MiniAppService {
         return cabinetBaseUrl + "/auth/magic?token=" + token;
     }
 
+    @Transactional
+    public Map<String, Object> reuseOrIssueCabinetAuthAccess(long userId, long workspaceId, Long telegramChatId) {
+        if (supportsAuthChallenges()) {
+            List<String> existing = jdbc.query("""
+                    SELECT short_code FROM saas.cabinet_auth_challenges
+                    WHERE mode = 'BOT_CODE' AND status = 'PENDING'
+                      AND user_id = ? AND workspace_id = ? AND expires_at > clock_timestamp()
+                    ORDER BY id DESC LIMIT 1
+                    """, (rs, i) -> rs.getString("short_code"), userId, workspaceId);
+            if (!existing.isEmpty() && existing.get(0) != null && existing.get(0).length() == 6) {
+                String code = existing.get(0);
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("cabinetUrl", cabinetBaseUrl);
+                out.put("magicLinkUrl", createCabinetMagicLink(userId, workspaceId));
+                out.put("code", code);
+                out.put("formattedCode", code.substring(0, 3) + " " + code.substring(3));
+                out.put("expiresInMinutes", 10);
+                return out;
+            }
+        }
+        return issueCabinetAuthAccess(userId, workspaceId, telegramChatId);
+    }
+
     /**
      * Issues a globally unique Variant 2A 6-digit login code (backed by partial UNIQUE index)
      * plus a 15-minute 1-click Magic Link (for Desktop Telegram).
@@ -964,11 +1055,11 @@ public class MiniAppService {
         String magicUrl = createCabinetMagicLink(userId, workspaceId);
         String code = null;
         if (supportsAuthChallenges()) {
+            // Scope expiry strictly to this user to prevent cross-tenant lock contention/deadlocks
             jdbc.update("""
                     UPDATE saas.cabinet_auth_challenges
                     SET status = 'EXPIRED'
-                    WHERE mode = 'BOT_CODE' AND status = 'PENDING'
-                      AND (user_id = ? OR expires_at <= clock_timestamp())
+                    WHERE mode = 'BOT_CODE' AND status = 'PENDING' AND user_id = ?
                     """, userId);
             Timestamp exp = Timestamp.from(Instant.now().plus(10, ChronoUnit.MINUTES));
             for (int attempt = 0; attempt < 16; attempt++) {
@@ -977,21 +1068,17 @@ public class MiniAppService {
                 byte[] cBuf = new byte[18];
                 random.nextBytes(cBuf);
                 String chlToken = "chl_" + Base64.getUrlEncoder().withoutPadding().encodeToString(cBuf);
-                try {
-                    int ins = jdbc.update("""
-                            INSERT INTO saas.cabinet_auth_challenges (
-                                challenge_token, short_code, mode, status,
-                                user_id, workspace_id, telegram_chat_id, expires_at
-                            ) VALUES (?, ?, 'BOT_CODE', 'PENDING', ?, ?, ?, ?)
-                            ON CONFLICT (short_code) WHERE mode = 'BOT_CODE' AND status = 'PENDING' AND short_code IS NOT NULL
-                            DO NOTHING
-                            """, chlToken, candidate, userId, workspaceId, telegramChatId, exp);
-                    if (ins == 1) {
-                        code = candidate;
-                        break;
-                    }
-                } catch (DuplicateKeyException ignored) {
-                    // Retry with fresh random code
+                int ins = jdbc.update("""
+                        INSERT INTO saas.cabinet_auth_challenges (
+                            challenge_token, short_code, mode, status,
+                            user_id, workspace_id, telegram_chat_id, expires_at
+                        ) VALUES (?, ?, 'BOT_CODE', 'PENDING', ?, ?, ?, ?)
+                        ON CONFLICT (short_code) WHERE mode = 'BOT_CODE' AND status = 'PENDING' AND short_code IS NOT NULL
+                        DO NOTHING
+                        """, chlToken, candidate, userId, workspaceId, telegramChatId, exp);
+                if (ins == 1) {
+                    code = candidate;
+                    break;
                 }
             }
         }
@@ -1006,12 +1093,23 @@ public class MiniAppService {
         return out;
     }
 
+    public String getLatestReportFileName(long workspaceId) {
+        List<String> rows = jdbc.query("""
+                SELECT COALESCE(file_name, 'Pixie_Report.pdf') AS file_name
+                FROM saas.report_archive
+                WHERE workspace_id = ? AND pdf_bytes IS NOT NULL
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                """, (rs, i) -> rs.getString("file_name"), workspaceId);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
     public Map<String, Object> getLatestReportPdf(long workspaceId) {
         List<Map<String, Object>> rows = jdbc.query("""
                 SELECT COALESCE(file_name, 'Pixie_Report.pdf') AS file_name, pdf_bytes
                 FROM saas.report_archive
                 WHERE workspace_id = ? AND pdf_bytes IS NOT NULL
-                ORDER BY created_at DESC
+                ORDER BY created_at DESC, id DESC
                 LIMIT 1
                 """, (rs, i) -> {
             Map<String, Object> m = new LinkedHashMap<>();
@@ -1025,16 +1123,19 @@ public class MiniAppService {
     @Transactional
     public Map<String, Object> switchTariff(long workspaceId, String code) {
         jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
-        PlanInfo p = resolvePlan(code);
+        PlanInfo p = findExactPlan(code);
+        if (p == null) {
+            throw new IllegalArgumentException("Неизвестный тариф: " + code);
+        }
         jdbc.update("UPDATE saas.workspaces SET tariff_code = ?, auto_renew = true, status = 'ACTIVE', updated_at = clock_timestamp() WHERE id = ?",
                 p.code(), workspaceId);
         Integer extraComp = jdbc.queryForObject(
                 "SELECT COALESCE(extra_competitors_slots, 0) FROM saas.workspaces WHERE id = ?",
                 Integer.class, workspaceId);
         int maxComps = p.compLimit() + (extraComp == null ? 0 : extraComp);
-        // Trim excess tracked competitors & services on downgrade so PDF and Cabinet stay consistent
+        // Soft-deactivate excess tracked competitors & services on downgrade (non-destructive, keeps PDF & Cabinet consistent)
         jdbc.update("""
-                DELETE FROM saas.tracked_salons
+                UPDATE saas.tracked_salons SET is_active = FALSE
                 WHERE id IN (
                     SELECT id FROM saas.tracked_salons
                     WHERE workspace_id = ? AND role = 'COMPETITOR' AND is_active = TRUE
@@ -1043,7 +1144,7 @@ public class MiniAppService {
                 )
                 """, workspaceId, maxComps);
         jdbc.update("""
-                DELETE FROM saas.tracked_services
+                UPDATE saas.tracked_services SET is_active = FALSE
                 WHERE id IN (
                     SELECT id FROM saas.tracked_services
                     WHERE workspace_id = ? AND is_active = TRUE
@@ -1056,8 +1157,14 @@ public class MiniAppService {
 
     @Transactional
     public Map<String, Object> cancelSubscription(long workspaceId) {
-        jdbc.update("UPDATE saas.workspaces SET auto_renew = false, status = 'CANCELLED_AT_PERIOD_END', updated_at = clock_timestamp() WHERE id = ?",
-                workspaceId);
+        jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
+        jdbc.update("""
+                UPDATE saas.workspaces
+                SET auto_renew = false,
+                    status = CASE WHEN status = 'ACTIVE' THEN 'CANCELLED_AT_PERIOD_END' ELSE status END,
+                    updated_at = clock_timestamp()
+                WHERE id = ?
+                """, workspaceId);
         return getState(workspaceId);
     }
 
@@ -1351,7 +1458,14 @@ public class MiniAppService {
     @Transactional
     public int resetTestWorkspace(Long companyId, Long telegramChatId) {
         List<Long> wsIds = new ArrayList<>();
-        if (companyId != null && companyId > 0) {
+        if (companyId != null && companyId > 0 && telegramChatId != null && telegramChatId > 0) {
+            // When both companyId and telegramChatId are provided, prefer workspaces owned by that telegramChatId
+            wsIds.addAll(jdbc.queryForList("""
+                    SELECT w.id FROM saas.workspaces w
+                    LEFT JOIN saas.users u ON u.id = w.owner_user_id
+                    WHERE w.company_id = ? AND (u.telegram_chat_id = ? OR u.telegram_chat_id IS NULL)
+                    """, Long.class, companyId, telegramChatId));
+        } else if (companyId != null && companyId > 0) {
             wsIds.addAll(jdbc.queryForList(
                     "SELECT id FROM saas.workspaces WHERE company_id = ?", Long.class, companyId));
         }
@@ -1366,8 +1480,10 @@ public class MiniAppService {
 
         int updated = 0;
         for (Long wid : wsIds) {
+            manualServicesSavedWs.remove(wid);
             jdbc.update("DELETE FROM saas.tracked_salons WHERE workspace_id = ? AND role = 'COMPETITOR'", wid);
             jdbc.update("DELETE FROM saas.tracked_services WHERE workspace_id = ?", wid);
+            jdbc.update("UPDATE saas.magic_links SET used_at = clock_timestamp() WHERE workspace_id = ? AND used_at IS NULL", wid);
             if (supportsWsV30()) {
                 updated += jdbc.update("""
                         UPDATE saas.workspaces

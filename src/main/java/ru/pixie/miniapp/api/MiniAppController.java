@@ -72,15 +72,21 @@ public class MiniAppController {
             if (launch.telegramUserId() != u.telegramId()) {
                 return ResponseEntity.status(403).body(Map.of("error", "Эта ссылка настройки предназначена для другого Telegram-аккаунта"));
             }
-            MiniAppPrincipal p = service.resolveOrProvisionForLaunch(
-                    launch.companyId(),
-                    launch.lineflowContactId(),
-                    u.telegramId(),
-                    u.fullName(),
-                    u.username(),
-                    launch.tariffCode()
-            );
-            return ResponseEntity.ok(Map.of("token", verifier.issueJwt(p), "principal", p, "devMode", devMode));
+            try {
+                MiniAppPrincipal p = service.resolveOrProvisionForLaunch(
+                        launch.companyId(),
+                        launch.lineflowContactId(),
+                        u.telegramId(),
+                        u.fullName(),
+                        u.username(),
+                        launch.tariffCode()
+                );
+                return ResponseEntity.ok(Map.of("token", verifier.issueJwt(p), "principal", p, "devMode", devMode));
+            } catch (SecurityException se) {
+                return ResponseEntity.status(403).body(Map.of("error", se.getMessage()));
+            } catch (IllegalArgumentException iae) {
+                return ResponseEntity.badRequest().body(Map.of("error", iae.getMessage()));
+            }
         }
 
         // 2. Returning user opening Mini App from persistent bot menu without a launch token
@@ -96,7 +102,12 @@ public class MiniAppController {
                 long cid = Long.parseLong(u.startParam().substring(6));
                 MiniAppPrincipal p = service.resolveOrProvision(cid, u.telegramId(), u.fullName(), u.username());
                 return ResponseEntity.ok(Map.of("token", verifier.issueJwt(p), "principal", p, "devMode", true));
-            } catch (NumberFormatException ignored) {}
+            } catch (NumberFormatException ignored) {
+            } catch (SecurityException se) {
+                return ResponseEntity.status(403).body(Map.of("error", se.getMessage()));
+            } catch (IllegalArgumentException iae) {
+                return ResponseEntity.badRequest().body(Map.of("error", iae.getMessage()));
+            }
         }
 
         return ResponseEntity.status(403).body(Map.of(
@@ -109,8 +120,12 @@ public class MiniAppController {
         if (!devMode) return ResponseEntity.status(403).body(Map.of("error", "Режим разработки отключён"));
         long cid = (req != null && req.companyId() != null && req.companyId() > 0) ? req.companyId() : MiniAppService.DEFAULT_COMPANY_ID;
         String tariff = req != null ? req.tariffCode() : null;
-        MiniAppPrincipal p = service.resolveOrProvisionForLaunch(cid, null, null, null, null, tariff);
-        return ResponseEntity.ok(Map.of("token", verifier.issueJwt(p), "principal", p, "devMode", true));
+        try {
+            MiniAppPrincipal p = service.resolveOrProvisionForLaunch(cid, null, null, null, null, tariff);
+            return ResponseEntity.ok(Map.of("token", verifier.issueJwt(p), "principal", p, "devMode", true));
+        } catch (IllegalArgumentException iae) {
+            return ResponseEntity.badRequest().body(Map.of("error", iae.getMessage()));
+        }
     }
 
     @GetMapping("/state")
@@ -183,20 +198,24 @@ public class MiniAppController {
     }
 
     @PostMapping("/auth-code")
-    public Map<String, Object> authCode(@AuthenticationPrincipal MiniAppPrincipal p) {
-        return service.issueCabinetAuthAccess(p.userId(), p.workspaceId(), p.telegramUserId());
+    public ResponseEntity<?> authCode(@AuthenticationPrincipal MiniAppPrincipal p) {
+        Map<String, Object> access = service.issueCabinetAuthAccess(p.userId(), p.workspaceId(), p.telegramUserId());
+        if (access.get("code") == null) {
+            return ResponseEntity.status(503).body(Map.of("error", "Не удалось сформировать код входа. Попробуйте через несколько секунд."));
+        }
+        return ResponseEntity.ok(access);
     }
 
     @PostMapping("/reports/latest/download-url")
     public ResponseEntity<?> latestPdfDownloadUrl(@AuthenticationPrincipal MiniAppPrincipal p) {
-        Map<String, Object> pdf = service.getLatestReportPdf(p.workspaceId());
-        if (pdf == null) {
+        String fileName = service.getLatestReportFileName(p.workspaceId());
+        if (fileName == null) {
             return ResponseEntity.status(404).body(Map.of("error", "Первый отчёт ещё формируется — он скоро придёт в чат бота"));
         }
+        String safeFile = sanitizeFileName(fileName);
         String dlToken = verifier.issueDownloadToken(p.workspaceId());
-        String fileName = String.valueOf(pdf.get("fileName"));
         String url = publicMiniAppBaseUrl + "/api/miniapp/reports/latest/pdf?dl=" + dlToken;
-        return ResponseEntity.ok(Map.of("url", url, "fileName", fileName));
+        return ResponseEntity.ok(Map.of("url", url, "fileName", safeFile));
     }
 
     @GetMapping("/reports/latest/pdf")
@@ -217,13 +236,25 @@ public class MiniAppController {
         if (pdf == null) {
             return ResponseEntity.status(404).body(Map.of("error", "Первый отчёт ещё формируется — он скоро придёт в чат бота"));
         }
-        String fileName = String.valueOf(pdf.get("fileName"));
+        String safeFile = sanitizeFileName(String.valueOf(pdf.get("fileName")));
         byte[] bytes = (byte[]) pdf.get("bytes");
-        ContentDisposition cd = ContentDisposition.attachment().filename(fileName, StandardCharsets.UTF_8).build();
+        ContentDisposition cd = ContentDisposition.attachment().filename(safeFile, StandardCharsets.UTF_8).build();
         return ResponseEntity.ok()
                 .contentType(MediaType.APPLICATION_PDF)
                 .header(HttpHeaders.CONTENT_DISPOSITION, cd.toString())
+                .header(HttpHeaders.CACHE_CONTROL, "no-store, no-cache, must-revalidate")
+                .header("Referrer-Policy", "no-referrer")
                 .body(bytes);
+    }
+
+    private static String sanitizeFileName(String raw) {
+        if (raw == null || raw.isBlank()) return "Pixie_Report.pdf";
+        String base = raw.replace('\\', '/');
+        int slash = base.lastIndexOf('/');
+        if (slash >= 0) base = base.substring(slash + 1);
+        base = base.replaceAll("[\\r\\n\\t\"<>:|?*\\x00-\\x1F]", "_").replace("..", "_").trim();
+        if (base.isEmpty()) return "Pixie_Report.pdf";
+        return base.toLowerCase().endsWith(".pdf") ? base : (base + ".pdf");
     }
 
     @PostMapping("/internal/test-reset")
@@ -254,7 +285,11 @@ public class MiniAppController {
         if (req == null || req.tariffCode() == null || req.tariffCode().isBlank()) {
             return ResponseEntity.badRequest().body(Map.of("error", "Укажите код тарифа"));
         }
-        return ResponseEntity.ok(service.switchTariff(p.workspaceId(), req.tariffCode()));
+        try {
+            return ResponseEntity.ok(service.switchTariff(p.workspaceId(), req.tariffCode()));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+        }
     }
 
     @PostMapping("/cancel")

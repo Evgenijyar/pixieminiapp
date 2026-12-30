@@ -222,6 +222,7 @@
             box.querySelectorAll('[data-add-found]').forEach(b => {
               b.addEventListener('click', () => {
                 const id = Number(b.dataset.addFound);
+                if (selectedCompIds.has(id)) { toast('Этот конкурент уже выбран'); return; }
                 if (selectedCompIds.size >= compLimit) { toast(`Лимит тарифа: ${compLimit} конкурентов`); return; }
                 haptic('light');
                 const item = found.find(x => x.companyId === id);
@@ -554,7 +555,9 @@
           </div>
           <div class="tariff-price">${p.priceRub.toLocaleString('ru-RU')} ₽ <span>/ мес</span></div>
           ${cur ? '<button type="button" disabled class="full">Активен</button>'
-                : `<button type="button" class="primary full" data-plan="${esc(p.code)}">Перейти на «${esc(p.nameRu)}»</button>`}
+                : (devMode
+                    ? `<button type="button" class="primary full" data-plan="${esc(p.code)}">Перейти на «${esc(p.nameRu)}»</button>`
+                    : '<button type="button" disabled class="full">Смена тарифа через бота Пикси</button>')}
         </div>`;
       }).join('') + (ws.autoRenew ? '<button type="button" class="full danger-subtle" id="btnCancelMini">Отключить автопродление в 1 клик</button>' : '<div class="muted" style="text-align:center;">Автопродление отключено</div>');
     } else if (activeTab === 'faq') {
@@ -612,7 +615,7 @@
       try {
         haptic('medium');
         lastCabinetAccess = await api('/api/miniapp/auth-code', { method: 'POST' });
-        toast('Код сформирован (действует 10 мин)');
+        toast(lastCabinetAccess && lastCabinetAccess.code ? 'Код сформирован (действует 10 мин)' : 'Не удалось сформировать код');
         renderConsole();
       } catch (e) { codeBtn.disabled = false; toast(e.message); }
     });

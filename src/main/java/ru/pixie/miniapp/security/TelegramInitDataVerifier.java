@@ -34,6 +34,7 @@ public class TelegramInitDataVerifier {
     public record VerifiedTelegramUser(long telegramId, String fullName, String username, String startParam) {}
 
     private static final Logger log = LoggerFactory.getLogger(TelegramInitDataVerifier.class);
+    public static final String JWT_ISSUER = "pixie-miniapp";
     private final byte[] jwtSecret;
     private final String botToken;
     private final ObjectMapper mapper = new ObjectMapper();
@@ -48,7 +49,7 @@ public class TelegramInitDataVerifier {
             byte[] rnd = new byte[32];
             new SecureRandom().nextBytes(rnd);
             this.jwtSecret = rnd;
-            log.info("pixie.auth.jwt-secret not configured — using ephemeral HS256 key for Mini App");
+            log.warn("pixie.auth.jwt-secret not configured or < 32 chars — using ephemeral HS256 key for Mini App (set JWT_SECRET in production!)");
         }
         this.botToken = botToken == null ? "" : botToken.trim();
     }
@@ -104,6 +105,7 @@ public class TelegramInitDataVerifier {
             long now = Instant.now().getEpochSecond();
             String h = b64(mapper.writeValueAsBytes(Map.of("alg", "HS256", "typ", "JWT")));
             Map<String, Object> body = new LinkedHashMap<>();
+            body.put("iss", JWT_ISSUER);
             body.put("uid", p.userId());
             body.put("wid", p.workspaceId());
             body.put("cid", p.companyId());
@@ -129,12 +131,20 @@ public class TelegramInitDataVerifier {
         try {
             byte[] expected = hmacSha256(jwtSecret, (parts[0] + "." + parts[1]).getBytes(StandardCharsets.UTF_8));
             if (!MessageDigest.isEqual(expected, Base64.getUrlDecoder().decode(parts[2]))) return Optional.empty();
+            JsonNode hdr = mapper.readTree(Base64.getUrlDecoder().decode(parts[0]));
+            if (!"HS256".equals(hdr.path("alg").asText(""))) return Optional.empty();
             JsonNode n = mapper.readTree(Base64.getUrlDecoder().decode(parts[1]));
+            String iss = n.path("iss").asText("");
+            if (!iss.isEmpty() && !JWT_ISSUER.equals(iss)) return Optional.empty();
             if (n.path("exp").asLong(0) < Instant.now().getEpochSecond()) return Optional.empty();
+            long uid = n.path("uid").asLong(0);
+            long wid = n.path("wid").asLong(0);
+            long cid = n.path("cid").asLong(0);
+            if (uid <= 0 || wid <= 0 || cid <= 0) return Optional.empty();
             Long tgid = n.has("tgid") && !n.path("tgid").isNull() && n.path("tgid").asLong(0) > 0
                     ? n.path("tgid").asLong() : null;
             return Optional.of(new MiniAppPrincipal(
-                    n.path("uid").asLong(), n.path("wid").asLong(), n.path("cid").asLong(),
+                    uid, wid, cid,
                     n.path("name").asText(""), n.path("tg").asText(""), tgid
             ));
         } catch (Exception e) {

@@ -50,4 +50,38 @@ class TelegramInitDataVerifierTest {
         assertEquals("Ритм", MiniAppService.resolvePlan("rhythm").nameRu());
         assertEquals("Горизонт", MiniAppService.resolvePlan("horizon").nameRu());
     }
+
+    @Test
+    void rejectsCrossServiceIssuerAndInvalidIds() throws Exception {
+        String secret = "0123456789abcdef0123456789abcdef";
+        TelegramInitDataVerifier v = new TelegramInitDataVerifier(secret, "999999:TEST_MINIAPP_TOKEN");
+
+        // Token signed with same secret but issuer = "pixie-app" must be rejected by MiniApp
+        long exp = Instant.now().getEpochSecond() + 3600;
+        String hdr = java.util.Base64.getUrlEncoder().withoutPadding()
+                .encodeToString("{\"alg\":\"HS256\",\"typ\":\"JWT\"}".getBytes(StandardCharsets.UTF_8));
+        String payCross = java.util.Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(("{\"iss\":\"pixie-app\",\"uid\":1,\"wid\":2,\"cid\":302904,\"exp\":" + exp + "}")
+                        .getBytes(StandardCharsets.UTF_8));
+        String sigCross = hmac(hdr + "." + payCross, secret);
+        assertTrue(v.verifyJwt(hdr + "." + payCross + "." + sigCross).isEmpty());
+
+        // Token with uid <= 0 must be rejected
+        String payBadUid = java.util.Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(("{\"iss\":\"pixie-miniapp\",\"uid\":0,\"wid\":2,\"cid\":302904,\"exp\":" + exp + "}")
+                        .getBytes(StandardCharsets.UTF_8));
+        String sigBadUid = hmac(hdr + "." + payBadUid, secret);
+        assertTrue(v.verifyJwt(hdr + "." + payBadUid + "." + sigBadUid).isEmpty());
+
+        // Strict plan lookup rejects unknown tariff code
+        assertNull(MiniAppService.findExactPlan("unknown_plan"));
+        assertNotNull(MiniAppService.findExactPlan("rhythm"));
+    }
+
+    private static String hmac(String data, String secret) throws Exception {
+        Mac m = Mac.getInstance("HmacSHA256");
+        m.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        return java.util.Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(m.doFinal(data.getBytes(StandardCharsets.UTF_8)));
+    }
 }

@@ -51,6 +51,14 @@ public final class ServiceNameMatcher {
             "(?U)(?:абонемент|\\bкурс[а-я]*\\b|\\b(?:[3-9]|1[0-9]|20)\\s*(?:процедур|сеанс|посещ))"
     );
     private static final Pattern SET_WORD_PATTERN = Pattern.compile("(?U)\\bсет\\b");
+    private static final Pattern BEARD_PLUS_MOUSTACHE = Pattern.compile(
+            "^[^+]*(бород[а-я]*\\s*\\+\\s*ус|ус[а-я]*\\s*\\+\\s*бород).*",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE
+    );
+    private static final Pattern BEARD_CUT_PLUS_ADDON = Pattern.compile(
+            "^[^+]*стрижк[а-я]*\\s+бород[а-я]*\\s*\\+\\s*(окантовк|воск|брить|камуфляж|тониров|маск|уход).*",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE
+    );
 
     /**
      * Master-grade-only words stripped when deduplicating the same service across master grades in {@link #rankOwnServices}.
@@ -929,9 +937,13 @@ public final class ServiceNameMatcher {
     // Helpers: cluster, format, gender, synonyms, zones
     // =========================================================================
     private static String effectiveCluster(Candidate c) {
-        // Guard against DB misclassifying lash extensions in "РЕСНИЦЫ" category as NAIL_*
+        // Guard against DB misclassifying lash extensions in "РЕСНИЦЫ" category as NAIL_*,
+        // while preserving BROW services inside combined "Брови и ресницы" categories
         String catLow = c.category() == null ? "" : c.category().toLowerCase(Locale.ROOT);
-        if (catLow.contains("ресниц") && !catLow.contains("ногт") && !catLow.contains("маникюр") && !catLow.contains("педикюр")) {
+        String nameLow = c.name() == null ? "" : c.name().toLowerCase(Locale.ROOT);
+        String ccUp = c.canonicalCode() == null ? "" : c.canonicalCode().toUpperCase(Locale.ROOT);
+        boolean explicitlyBrow = nameLow.contains("бров") || ccUp.startsWith("BROW_");
+        if (!explicitlyBrow && catLow.contains("ресниц") && !catLow.contains("ногт") && !catLow.contains("маникюр") && !catLow.contains("педикюр")) {
             return "LASH";
         }
         if (c.clusterCode() != null && !c.clusterCode().isBlank() && !"OTHER".equalsIgnoreCase(c.clusterCode())) {
@@ -1009,7 +1021,8 @@ public final class ServiceNameMatcher {
         // Explicit combo markers ('+', 'комплекс', 'комбо') checked FIRST so "Стрижка + борода"
         // is never mistaken for "стрижка бороды" after '+' is stripped during normalization!
         boolean hasExplicitPlus = raw != null && raw.contains("+")
-                && !raw.toLowerCase(Locale.ROOT).matches(".*(бород[а-я]*\\s*\\+\\s*ус|ус[а-я]*\\s*\\+\\s*бород).*");
+                && !BEARD_PLUS_MOUSTACHE.matcher(raw).matches()
+                && !BEARD_CUT_PLUS_ADDON.matcher(raw).matches();
         if (hasExplicitPlus || norm.contains("комплекс") || norm.contains("комбо")) {
             return true;
         }
