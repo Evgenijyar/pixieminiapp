@@ -340,7 +340,7 @@ public class MiniAppService {
             String in = String.join(",", Collections.nCopies(selectedCompIds.size(), "?"));
             jdbc.query("""
                     SELECT id, COALESCE(name, 'Салон #' || id) AS name, address, yandex_rating, two_gis_rating
-                    FROM app.platform_companies WHERE id IN (""" + in + ")", rs -> {
+                    FROM app.platform_companies WHERE id IN (""" + in + ") AND is_active = TRUE", rs -> {
                 long id = rs.getLong("id");
                 Map<String, Object> m = new LinkedHashMap<>();
                 m.put("companyId", id);
@@ -358,7 +358,12 @@ public class MiniAppService {
                 FROM collect.salon_competitor_edges l
                 JOIN app.platform_companies c ON c.id = l.target_company_id
                 WHERE l.source_company_id = ? AND c.is_active = TRUE
-                ORDER BY l.rank_order ASC LIMIT 15
+                ORDER BY l.service_overlap_pct DESC NULLS LAST,
+                         l.shared_codes_count DESC NULLS LAST,
+                         l.distance_km ASC NULLS LAST,
+                         l.rank_order ASC,
+                         l.target_company_id ASC
+                LIMIT 15
                 """, rs -> {
             long id = rs.getLong("id");
             double dkm = rs.getDouble("distance_km");
@@ -402,6 +407,14 @@ public class MiniAppService {
         }
 
         // 2. Services (unified own_service_id + SVC:<id> + legacy canonical_code fallback)
+        // Collect the active selected competitor IDs (after applying tariff limit above) for unified service match ranking
+        List<Long> activeCompIds = new ArrayList<>();
+        for (Map<String, Object> m : compCandidates.values()) {
+            if (Boolean.TRUE.equals(m.get("selected"))) {
+                activeCompIds.add(((Number) m.get("companyId")).longValue());
+            }
+        }
+
         Set<Long> selectedSvcIds = new LinkedHashSet<>();
         Set<String> selectedLegacyCodes = new LinkedHashSet<>();
         if (supportsOwnServiceId()) {
@@ -437,7 +450,18 @@ public class MiniAppService {
             }, workspaceId);
         }
 
+        List<ServiceNameMatcher.RankedService> rankedOwn = rankOwnServicesAgainstCompetitors(companyId, activeCompIds);
+        Map<Long, ServiceNameMatcher.RankedService> rankedById = new LinkedHashMap<>();
+        Map<String, ServiceNameMatcher.RankedService> rankedByTitleKey = new LinkedHashMap<>();
+        for (ServiceNameMatcher.RankedService r : rankedOwn) {
+            rankedById.put(r.service().id(), r);
+            String tKey = cleanServiceTitle(r.service().name()).toLowerCase(Locale.ROOT)
+                    + "|" + Optional.ofNullable(r.service().canonicalCode()).orElse("");
+            rankedByTitleKey.putIfAbsent(tKey, r);
+        }
+
         Map<Long, Map<String, Object>> svcMap = new LinkedHashMap<>();
+        Set<String> addedTitleKeys = new HashSet<>();
         if (!selectedSvcIds.isEmpty()) {
             String sIn = String.join(",", Collections.nCopies(selectedSvcIds.size(), "?"));
             jdbc.query("""
@@ -447,34 +471,34 @@ public class MiniAppService {
                     WHERE s.id IN (""" + sIn + ") AND s.company_id = ? AND s.is_active = TRUE", rs -> {
                 long sid = rs.getLong("id");
                 long pr = Math.round(rs.getDouble("price"));
+                String cc = Optional.ofNullable(rs.getString("canonical_code")).orElse("");
+                String cleanTitle = cleanServiceTitle(rs.getString("name"));
+                String tKey = cleanTitle.toLowerCase(Locale.ROOT) + "|" + cc;
+                ServiceNameMatcher.RankedService rInfo = rankedById.get(sid);
+                if (rInfo == null) rInfo = rankedByTitleKey.get(tKey);
                 Map<String, Object> m = new LinkedHashMap<>();
                 m.put("serviceId", sid);
                 m.put("code", SVC_ROW_PREFIX + sid);
-                m.put("canonicalCode", Optional.ofNullable(rs.getString("canonical_code")).orElse(""));
-                m.put("title", cleanServiceTitle(rs.getString("name")));
+                m.put("canonicalCode", cc);
+                m.put("title", cleanTitle);
                 m.put("price", pr);
+                m.put("matchedCompetitors", rInfo == null ? 0 : rInfo.matchedCompsCount());
                 m.put("selected", true);
                 svcMap.put(sid, m);
+                addedTitleKeys.add(tKey);
             }, appendArg(selectedSvcIds, companyId));
         }
 
         Set<String> matchedLegacyCodes = new HashSet<>();
-        jdbc.query("""
-                SELECT s.id, s.name, s.canonical_code,
-                       COALESCE(NULLIF(s.price_min, 0), NULLIF(s.price_max, 0)) AS price,
-                       COALESCE(t.is_anchor, false) AS is_anchor
-                FROM collect.salon_services s
-                LEFT JOIN collect.service_taxonomy t ON t.canonical_code = s.canonical_code
-                WHERE s.company_id = ? AND s.is_active = TRUE
-                  AND COALESCE(NULLIF(s.price_min, 0), NULLIF(s.price_max, 0)) > 0
-                ORDER BY COALESCE(t.is_anchor, false) DESC,
-                         (s.canonical_code IS NOT NULL) DESC,
-                         s.id ASC
-                LIMIT 45
-                """, rs -> {
-            long sid = rs.getLong("id");
-            if (svcMap.containsKey(sid)) return;
-            String cc = rs.getString("canonical_code");
+        int addedFromRanked = 0;
+        for (ServiceNameMatcher.RankedService r : rankedOwn) {
+            if (addedFromRanked >= 45) break;
+            long sid = r.service().id();
+            if (svcMap.containsKey(sid)) continue;
+            String cc = r.service().canonicalCode();
+            String cleanTitle = cleanServiceTitle(r.service().name());
+            String tKey = cleanTitle.toLowerCase(Locale.ROOT) + "|" + Optional.ofNullable(cc).orElse("");
+            if (addedTitleKeys.contains(tKey)) continue;
             boolean sel = selectedSvcIds.contains(sid);
             if (!sel && selectedSvcIds.isEmpty() && cc != null && selectedLegacyCodes.contains(cc) && matchedLegacyCodes.add(cc)) {
                 sel = true;
@@ -483,11 +507,14 @@ public class MiniAppService {
             m.put("serviceId", sid);
             m.put("code", SVC_ROW_PREFIX + sid);
             m.put("canonicalCode", cc == null ? "" : cc);
-            m.put("title", cleanServiceTitle(rs.getString("name")));
-            m.put("price", Math.round(rs.getDouble("price")));
+            m.put("title", cleanTitle);
+            m.put("price", r.service().price() == null ? 0L : Math.round(r.service().price()));
+            m.put("matchedCompetitors", r.matchedCompsCount());
             m.put("selected", sel);
             svcMap.put(sid, m);
-        }, companyId);
+            addedTitleKeys.add(tKey);
+            addedFromRanked++;
+        }
 
         int svcLimit = ((Number) ws.get("servicesLimit")).intValue();
         int svcSelCount = 0;
@@ -501,6 +528,16 @@ public class MiniAppService {
             }
         }
         if (!onboardingDone && svcSelCount < svcLimit) {
+            // Prefer diverse top services order (matched > 0 and distinct directions first)
+            List<ServiceNameMatcher.RankedService> diverseTop = ServiceNameMatcher.selectDiverseTopServices(rankedOwn, svcLimit);
+            for (ServiceNameMatcher.RankedService r : diverseTop) {
+                if (svcSelCount >= svcLimit) break;
+                Map<String, Object> m = svcMap.get(r.service().id());
+                if (m != null && !Boolean.TRUE.equals(m.get("selected"))) {
+                    m.put("selected", true);
+                    svcSelCount++;
+                }
+            }
             for (Map<String, Object> m : svcMap.values()) {
                 if (svcSelCount >= svcLimit) break;
                 if (!Boolean.TRUE.equals(m.get("selected"))) {
@@ -596,10 +633,12 @@ public class MiniAppService {
     public Map<String, Object> saveCompetitors(long workspaceId, List<Long> companyIds) {
         jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
         Map<String, Object> ws = jdbc.queryForMap(
-                "SELECT company_id, COALESCE(tariff_code,'rhythm') AS tc, COALESCE(extra_competitors_slots,0) AS ex FROM saas.workspaces WHERE id = ?",
+                "SELECT company_id, COALESCE(tariff_code,'rhythm') AS tc, COALESCE(extra_competitors_slots,0) AS ex, COALESCE(onboarding_completed, false) AS onb FROM saas.workspaces WHERE id = ?",
                 workspaceId);
         long ownId = ((Number) ws.get("company_id")).longValue();
-        int limit = resolvePlan(String.valueOf(ws.get("tc"))).compLimit() + ((Number) ws.get("ex")).intValue();
+        var plan = resolvePlan(String.valueOf(ws.get("tc")));
+        int limit = plan.compLimit() + ((Number) ws.get("ex")).intValue();
+        boolean onboardingDone = Boolean.TRUE.equals(ws.get("onb"));
         List<Long> clean = companyIds == null ? List.of() : companyIds.stream().filter(id -> id != null && id > 0 && id != ownId).distinct().toList();
         if (clean.isEmpty()) throw new IllegalArgumentException("Выберите хотя бы одного конкурента");
         if (clean.size() > limit) throw new IllegalArgumentException("Лимит вашего тарифа: " + limit + " конкурентов");
@@ -620,6 +659,9 @@ public class MiniAppService {
                     VALUES (?, ?, 'COMPETITOR', 0, ?, 'MANUAL', true)
                     ON CONFLICT (workspace_id, company_id) DO UPDATE SET is_active = true, sort_order = EXCLUDED.sort_order
                     """, workspaceId, id, ord++);
+        }
+        if (!onboardingDone) {
+            reseedTrackedServicesForCompetitors(workspaceId, ownId, orderedValid, plan.servicesLimit());
         }
         return getState(workspaceId);
     }
@@ -1015,47 +1057,41 @@ public class MiniAppService {
                 VALUES (?, ?, 'OWN', 0, 0, 'AUTO', true) ON CONFLICT DO NOTHING
                 """, workspaceId, companyId);
         jdbc.update("DELETE FROM saas.tracked_salons WHERE workspace_id = ? AND role = 'COMPETITOR'", workspaceId);
-        List<Long> comps = jdbc.query("""
-                SELECT e.target_company_id
+        List<long[]> comps = jdbc.query("""
+                SELECT e.target_company_id, COALESCE(ROUND(e.distance_km * 1000), 0)::int AS dist_m
                 FROM collect.salon_competitor_edges e
                 JOIN app.platform_companies c ON c.id = e.target_company_id
                 WHERE e.source_company_id = ? AND c.is_active = TRUE
-                ORDER BY e.rank_order ASC LIMIT ?
-                """, (rs, i) -> rs.getLong("target_company_id"), companyId, compLimit);
+                ORDER BY e.service_overlap_pct DESC NULLS LAST,
+                         e.shared_codes_count DESC NULLS LAST,
+                         e.distance_km ASC NULLS LAST,
+                         e.rank_order ASC,
+                         e.target_company_id ASC
+                LIMIT ?
+                """, (rs, i) -> new long[]{rs.getLong("target_company_id"), rs.getInt("dist_m")}, companyId, compLimit);
+        List<Long> compIds = new ArrayList<>();
         int ord = 1;
-        for (long c : comps) {
+        for (long[] c : comps) {
+            compIds.add(c[0]);
             jdbc.update("""
                     INSERT INTO saas.tracked_salons (workspace_id, company_id, role, distance_m, sort_order, source, is_active)
-                    VALUES (?, ?, 'COMPETITOR', 0, ?, 'AUTO', true) ON CONFLICT DO NOTHING
-                    """, workspaceId, c, ord++);
+                    VALUES (?, ?, 'COMPETITOR', ?, ?, 'AUTO', true) ON CONFLICT DO NOTHING
+                    """, workspaceId, c[0], (int) c[1], ord++);
         }
 
+        reseedTrackedServicesForCompetitors(workspaceId, companyId, compIds, svcLimit);
+    }
+
+    private void reseedTrackedServicesForCompetitors(long workspaceId, long companyId, List<Long> compIds, int svcLimit) {
         jdbc.update("DELETE FROM saas.tracked_services WHERE workspace_id = ?", workspaceId);
-        List<Map<String, Object>> svcs = jdbc.query("""
-                SELECT DISTINCT ON (COALESCE(s.canonical_code, 'ID_' || s.id))
-                       s.id, s.name, COALESCE(t.is_anchor, false) AS is_anchor
-                FROM collect.salon_services s
-                LEFT JOIN collect.service_taxonomy t ON t.canonical_code = s.canonical_code
-                WHERE s.company_id = ? AND s.is_active = TRUE
-                  AND COALESCE(NULLIF(s.price_min, 0), NULLIF(s.price_max, 0)) > 0
-                  AND COALESCE(s.cluster_code, 'OTHER') <> 'OTHER'
-                ORDER BY COALESCE(s.canonical_code, 'ID_' || s.id),
-                         COALESCE(t.is_anchor, false) DESC, s.id ASC
-                """, (rs, i) -> {
-            Map<String, Object> m = new LinkedHashMap<>();
-            m.put("id", rs.getLong("id"));
-            m.put("title", cleanServiceTitle(rs.getString("name")));
-            m.put("anchor", rs.getBoolean("is_anchor"));
-            return m;
-        }, companyId);
-        svcs.sort((a, b) -> Boolean.compare((Boolean) b.get("anchor"), (Boolean) a.get("anchor")));
+        List<ServiceNameMatcher.RankedService> ranked = rankOwnServicesAgainstCompetitors(companyId, compIds);
+        List<ServiceNameMatcher.RankedService> topSvcs = ServiceNameMatcher.selectDiverseTopServices(ranked, svcLimit);
         boolean hasOwnCol = supportsOwnServiceId();
         int sOrd = 1;
-        for (Map<String, Object> sv : svcs) {
-            if (sOrd > svcLimit) break;
-            long sid = ((Number) sv.get("id")).longValue();
+        for (ServiceNameMatcher.RankedService sv : topSvcs) {
+            long sid = sv.service().id();
             String rowKey = SVC_ROW_PREFIX + sid;
-            String title = String.valueOf(sv.get("title"));
+            String title = cleanServiceTitle(sv.service().name());
             if (hasOwnCol) {
                 jdbc.update("""
                         INSERT INTO saas.tracked_services (workspace_id, canonical_code, own_service_id, title_ru, sort_order, is_active)
@@ -1068,6 +1104,60 @@ public class MiniAppService {
                         """, workspaceId, rowKey, title, sOrd++);
             }
         }
+    }
+
+    /**
+     * Loads active services of {@code companyId} and {@code compIds} and ranks own services by
+     * maximum confirmed matches via the unified {@link ServiceNameMatcher} v4.0 engine.
+     */
+    private List<ServiceNameMatcher.RankedService> rankOwnServicesAgainstCompetitors(long companyId, List<Long> compIds) {
+        List<Long> allIds = new ArrayList<>();
+        allIds.add(companyId);
+        if (compIds != null) {
+            for (Long cid : compIds) {
+                if (cid != null && cid > 0 && !allIds.contains(cid)) allIds.add(cid);
+            }
+        }
+        String in = String.join(",", Collections.nCopies(allIds.size(), "?"));
+        List<ServiceNameMatcher.Candidate> ownList = new ArrayList<>();
+        Map<Long, List<ServiceNameMatcher.Candidate>> compMap = new LinkedHashMap<>();
+        if (compIds != null) {
+            for (Long cid : compIds) {
+                if (cid != null && cid > 0) compMap.put(cid, new ArrayList<>());
+            }
+        }
+        jdbc.query("""
+                SELECT id, company_id, name, COALESCE(category_name, '') AS cat,
+                       canonical_code, cluster_code,
+                       COALESCE(NULLIF(price_min, 0), NULLIF(price_max, 0)) AS price
+                FROM collect.salon_services
+                WHERE company_id IN (""" + in + """
+                ) AND is_active = TRUE
+                  AND COALESCE(NULLIF(price_min, 0), NULLIF(price_max, 0)) > 0
+                ORDER BY COALESCE(display_order, 9999) ASC, id ASC
+                """, rs -> {
+            double pr = rs.getDouble("price");
+            if (rs.wasNull() || pr <= 0) return;
+            long cid = rs.getLong("company_id");
+            var cand = new ServiceNameMatcher.Candidate(
+                    rs.getLong("id"),
+                    rs.getString("name"),
+                    rs.getString("cat"),
+                    rs.getString("canonical_code"),
+                    rs.getString("cluster_code"),
+                    pr
+            );
+            if (cid == companyId) {
+                ownList.add(cand);
+            } else if (compMap.containsKey(cid)) {
+                compMap.get(cid).add(cand);
+            }
+        }, allIds.toArray());
+
+        Set<String> anchorCodes = new HashSet<>(jdbc.queryForList(
+                "SELECT DISTINCT canonical_code FROM collect.service_taxonomy WHERE COALESCE(is_anchor, FALSE) = TRUE",
+                String.class));
+        return ServiceNameMatcher.rankOwnServices(ownList, compMap, anchorCodes);
     }
 
     private void ensureScheduleAndRecipient(long workspaceId, String city, String safeTg, Long tgUserId) {
