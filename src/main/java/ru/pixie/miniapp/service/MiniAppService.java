@@ -1,10 +1,15 @@
 package ru.pixie.miniapp.service;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import ru.pixie.miniapp.security.TelegramInitDataVerifier.MiniAppPrincipal;
 
 import java.security.SecureRandom;
@@ -17,6 +22,7 @@ import java.util.*;
 @Service
 public class MiniAppService {
 
+    private static final Logger log = LoggerFactory.getLogger(MiniAppService.class);
     public static final long DEFAULT_COMPANY_ID = 302904L; // Malina_epill (dev mode only)
     private static final String SVC_ROW_PREFIX = "SVC:";
     private static final Set<String> TRIVIAL_CODES = Set.of(
@@ -27,6 +33,8 @@ public class MiniAppService {
 
     private final JdbcTemplate jdbc;
     private final OnboardingWebhookDispatcher webhookDispatcher;
+    private final PixieCoreMatchingClient matchingClient;
+    private final TransactionTemplate txTemplate;
     private final String cabinetBaseUrl;
     private final SecureRandom random = new SecureRandom();
     private final Set<Long> manualServicesSavedWs = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -43,15 +51,29 @@ public class MiniAppService {
     private volatile Boolean hasNotifTimezoneCol;
     private volatile Boolean hasRecipientTgChatCol;
     private volatile Boolean hasAuthChallengesTable;
+    private volatile Boolean hasV31MatchingSchema;
 
+    @Autowired
     public MiniAppService(
             JdbcTemplate jdbc,
             OnboardingWebhookDispatcher webhookDispatcher,
+            @Autowired(required = false) PixieCoreMatchingClient matchingClient,
+            @Autowired(required = false) PlatformTransactionManager txManager,
             @Value("${pixie.cabinet.base-url:http://127.0.0.1:8082}") String cabinetBaseUrl
     ) {
         this.jdbc = jdbc;
         this.webhookDispatcher = webhookDispatcher;
+        this.matchingClient = matchingClient;
+        this.txTemplate = txManager != null ? new TransactionTemplate(txManager) : null;
         this.cabinetBaseUrl = cabinetBaseUrl.replaceAll("/+$", "");
+    }
+
+    private void runInTx(Runnable action) {
+        if (txTemplate != null) {
+            txTemplate.executeWithoutResult(st -> action.run());
+        } else {
+            action.run();
+        }
     }
 
     private boolean probeColumn(String table, String col) {
@@ -103,6 +125,46 @@ public class MiniAppService {
         boolean ok = probeTable("cabinet_auth_challenges");
         if (ok) hasAuthChallengesTable = true;
         return ok;
+    }
+
+    private boolean supportsV31Matching() {
+        if (Boolean.TRUE.equals(hasV31MatchingSchema)) return true;
+        boolean ok = probeColumn("workspaces", "rematch_needed") && probeTable("workspace_service_ranks");
+        if (ok) hasV31MatchingSchema = true;
+        return ok;
+    }
+
+    private void markRematchNeededInTx(long workspaceId) {
+        if (supportsV31Matching()) {
+            jdbc.update("UPDATE saas.workspaces SET rematch_needed = true, updated_at = clock_timestamp() WHERE id = ?", workspaceId);
+        }
+    }
+
+    private boolean ensureWorkspaceMatchesFresh(long workspaceId, List<Long> activeCompIds) {
+        if (!supportsV31Matching()) return true;
+        List<Map<String, Object>> rows = jdbc.queryForList("""
+                SELECT rematch_needed, rematched_at, COALESCE(matched_competitors_sig, '') AS sig
+                FROM saas.workspaces WHERE id = ?
+                """, workspaceId);
+        if (rows.isEmpty()) return true;
+        Map<String, Object> r = rows.get(0);
+        String curSig = activeCompIds == null ? "" : activeCompIds.stream()
+                .filter(id -> id != null && id > 0)
+                .distinct()
+                .sorted()
+                .map(String::valueOf)
+                .collect(java.util.stream.Collectors.joining(","));
+        boolean stale = Boolean.TRUE.equals(r.get("rematch_needed"))
+                || r.get("rematched_at") == null
+                || !curSig.equals(String.valueOf(r.get("sig")));
+        if (!stale) return true;
+        if (TransactionSynchronizationManager.isActualTransactionActive()
+                && !TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
+            log.warn("Skipped synchronous PixieCore rematch inside active write transaction for workspace={}", workspaceId);
+            return false;
+        }
+        if (matchingClient == null) return false;
+        return matchingClient.requestRematch(workspaceId, false);
     }
 
     private static String escapeLike(String raw) {
@@ -196,13 +258,30 @@ public class MiniAppService {
         ));
     }
 
-    @Transactional
     public MiniAppPrincipal resolveOrProvision(long companyId, Long tgUserId, String displayName, String tgUsername) {
         return resolveOrProvisionForLaunch(companyId, null, tgUserId, displayName, tgUsername, null);
     }
 
-    @Transactional
+    private record LaunchTxOutcome(MiniAppPrincipal principal, boolean shouldReseedServices) {}
+
     public MiniAppPrincipal resolveOrProvisionForLaunch(
+            long companyId,
+            Long lineflowContactId,
+            Long tgUserId,
+            String displayName,
+            String tgUsername,
+            String paidTariffCode
+    ) {
+        LaunchTxOutcome out = txTemplate != null
+                ? txTemplate.execute(st -> resolveOrProvisionInTx(companyId, lineflowContactId, tgUserId, displayName, tgUsername, paidTariffCode))
+                : resolveOrProvisionInTx(companyId, lineflowContactId, tgUserId, displayName, tgUsername, paidTariffCode);
+        if (out != null && matchingClient != null && out.shouldReseedServices()) {
+            matchingClient.requestRematch(out.principal().workspaceId(), true);
+        }
+        return out == null ? null : out.principal();
+    }
+
+    private LaunchTxOutcome resolveOrProvisionInTx(
             long companyId,
             Long lineflowContactId,
             Long tgUserId,
@@ -285,6 +364,7 @@ public class MiniAppService {
         Timestamp paidUntil = Timestamp.from(Instant.now().plus(30, ChronoUnit.DAYS));
         boolean wsV30 = supportsWsV30();
         long wid;
+        boolean shouldReseedServices = false;
         if (existingWs.isEmpty()) {
             if (wsV30) {
                 wid = jdbc.queryForObject("""
@@ -304,6 +384,8 @@ public class MiniAppService {
                         """, Long.class, uid, salonName, plan.code(), city, companyId, paidUntil);
             }
             seedDefaults(wid, companyId, plan.compLimit(), plan.servicesLimit(), city, safeTg, tgUserId);
+            markRematchNeededInTx(wid);
+            shouldReseedServices = true;
         } else {
             wid = ((Number) existingWs.get(0).get("id")).longValue();
             Long existingOwnerId = existingWs.get(0).get("ownerUserId") instanceof Number n ? n.longValue() : null;
@@ -336,8 +418,10 @@ public class MiniAppService {
                             WHERE id = ?
                             """, uid, plan.code(), wid);
                 }
-                // Re-seed initial competitors & services to match the newly paid tariff limits (3/5/10 & 5/10/25)
-                reseedInitialCompetitorsAndServices(wid, companyId, plan.compLimit(), plan.servicesLimit());
+                // Re-seed initial competitors to match the newly paid tariff limits; PixieCore reseeds services right after commit
+                reseedInitialCompetitors(wid, companyId, plan.compLimit());
+                markRematchNeededInTx(wid);
+                shouldReseedServices = true;
             } else if (wsV30 && lineflowContactId != null && lineflowContactId > 0) {
                 jdbc.update("""
                         UPDATE saas.workspaces
@@ -348,7 +432,7 @@ public class MiniAppService {
             }
             ensureScheduleAndRecipient(wid, city, safeTg, tgUserId);
         }
-        return new MiniAppPrincipal(uid, wid, companyId, safeName, safeTg, tgUserId);
+        return new LaunchTxOutcome(new MiniAppPrincipal(uid, wid, companyId, safeName, safeTg, tgUserId), shouldReseedServices);
     }
 
     public Map<String, Object> getState(long workspaceId) {
@@ -472,6 +556,9 @@ public class MiniAppService {
             }
         }
 
+        // Ensure PixieCore (Single Matching Authority) has materialized ranks & initial tracked services BEFORE reading tracked_services
+        boolean matchingPending = !ensureWorkspaceMatchesFresh(workspaceId, activeCompIds);
+
         Set<Long> selectedSvcIds = new LinkedHashSet<>();
         Set<String> selectedLegacyCodes = new LinkedHashSet<>();
         if (supportsOwnServiceId()) {
@@ -507,13 +594,69 @@ public class MiniAppService {
             }, workspaceId);
         }
 
-        List<ServiceNameMatcher.RankedService> rankedOwn = rankOwnServicesAgainstCompetitors(companyId, activeCompIds);
         int svcLimit = ((Number) ws.get("servicesLimit")).intValue();
-        Map<Long, ServiceNameMatcher.RankedService> rankedById = new LinkedHashMap<>();
-        Map<String, ServiceNameMatcher.RankedService> rankedByDedupKey = new LinkedHashMap<>();
-        for (ServiceNameMatcher.RankedService r : rankedOwn) {
-            rankedById.put(r.service().id(), r);
-            rankedByDedupKey.putIfAbsent(ServiceNameMatcher.dedupServiceKey(r.service()), r);
+
+        record RankedRow(long serviceId, String name, String canonicalCode, long price, int matchedComps, boolean recommended, boolean primaryGrade, String dedupKey) {}
+        List<RankedRow> rankedOwn = new ArrayList<>();
+        if (supportsV31Matching()) {
+            jdbc.query("""
+                    SELECT r.own_service_id, s.name, COALESCE(s.canonical_code, '') AS cc,
+                           """ + MID_PRICE_SQL + """
+                           AS price,
+                           r.matched_comps_count, r.is_recommended,
+                           COALESCE(r.is_primary_grade, true) AS is_primary_grade,
+                           COALESCE(r.dedup_key, '') AS dedup_key
+                    FROM saas.workspace_service_ranks r
+                    JOIN collect.salon_services s ON s.id = r.own_service_id
+                    WHERE r.workspace_id = ?
+                      AND s.company_id = ?
+                      AND s.is_active = TRUE
+                      AND (COALESCE(s.price_min, 0) > 0 OR COALESCE(s.price_max, 0) > 0)
+                    ORDER BY r.is_primary_grade DESC, r.rank_order ASC, r.own_service_id ASC
+                    """, rs -> {
+                double prVal = rs.getDouble("price");
+                if (rs.wasNull() || prVal <= 0) return;
+                rankedOwn.add(new RankedRow(
+                        rs.getLong("own_service_id"),
+                        rs.getString("name"),
+                        rs.getString("cc"),
+                        Math.round(prVal),
+                        rs.getInt("matched_comps_count"),
+                        rs.getBoolean("is_recommended"),
+                        rs.getBoolean("is_primary_grade"),
+                        rs.getString("dedup_key")
+                ));
+            }, workspaceId, companyId);
+        }
+        if (rankedOwn.isEmpty()) {
+            // Graceful fallback when PixieCore is temporarily offline on initial load
+            jdbc.query("""
+                    SELECT id, name, COALESCE(canonical_code, '') AS cc,
+                           """ + MID_PRICE_SQL + """
+                           AS price
+                    FROM collect.salon_services
+                    WHERE company_id = ? AND is_active = TRUE
+                      AND (COALESCE(price_min, 0) > 0 OR COALESCE(price_max, 0) > 0)
+                    ORDER BY COALESCE(display_order, 9999) ASC, id ASC
+                    LIMIT 60
+                    """, rs -> {
+                double prVal = rs.getDouble("price");
+                if (rs.wasNull() || prVal <= 0) return;
+                long sid = rs.getLong("id");
+                String nm = rs.getString("name");
+                rankedOwn.add(new RankedRow(sid, nm, rs.getString("cc"), Math.round(prVal), 0, false, true, "RAW:" + sid));
+            }, companyId);
+        }
+
+        Map<Long, RankedRow> rankedById = new LinkedHashMap<>();
+        List<Long> recommendedOrder = new ArrayList<>();
+        Set<Long> priorityIds = new HashSet<>();
+        for (RankedRow r : rankedOwn) {
+            rankedById.put(r.serviceId(), r);
+            if (r.primaryGrade() && r.recommended()) {
+                recommendedOrder.add(r.serviceId());
+                priorityIds.add(r.serviceId());
+            }
         }
 
         Map<Long, Map<String, Object>> svcMap = new LinkedHashMap<>();
@@ -523,10 +666,9 @@ public class MiniAppService {
             Map<Long, Map<String, Object>> loadedSelected = new HashMap<>();
             Map<Long, String> loadedDedupKeys = new HashMap<>();
             jdbc.query("""
-                    SELECT s.id, s.name, COALESCE(s.category_name, '') AS cat, s.canonical_code, s.cluster_code,
-                           CASE WHEN COALESCE(s.price_min, 0) > 0 AND COALESCE(s.price_max, 0) > COALESCE(s.price_min, 0)
-                                THEN (s.price_min + s.price_max) / 2.0
-                                ELSE COALESCE(NULLIF(GREATEST(s.price_min, 0), 0), NULLIF(GREATEST(s.price_max, 0), 0)) END AS price
+                    SELECT s.id, s.name, COALESCE(s.canonical_code, '') AS cc,
+                           """ + MID_PRICE_SQL + """
+                           AS price
                     FROM collect.salon_services s
                     WHERE s.id IN (""" + sIn + """
                     ) AND s.company_id = ? AND s.is_active = TRUE
@@ -535,27 +677,19 @@ public class MiniAppService {
                 long sid = rs.getLong("id");
                 double prVal = rs.getDouble("price");
                 if (rs.wasNull() || prVal <= 0) return;
-                long pr = Math.round(prVal);
-                String rawName = rs.getString("name");
-                String cc = Optional.ofNullable(rs.getString("canonical_code")).orElse("");
-                String cleanTitle = cleanServiceTitle(rawName);
-                var tmpCand = new ServiceNameMatcher.Candidate(sid, rawName, rs.getString("cat"),
-                        cc.isEmpty() ? null : cc, rs.getString("cluster_code"), prVal);
-                String dKey = ServiceNameMatcher.dedupServiceKey(tmpCand);
-                ServiceNameMatcher.RankedService rInfo = rankedById.get(sid);
-                if (rInfo == null) rInfo = rankedByDedupKey.get(dKey);
+                RankedRow rInfo = rankedById.get(sid);
+                String dKey = (rInfo != null && !rInfo.dedupKey().isEmpty()) ? rInfo.dedupKey() : ("ID:" + sid);
                 Map<String, Object> m = new LinkedHashMap<>();
                 m.put("serviceId", sid);
                 m.put("code", SVC_ROW_PREFIX + sid);
-                m.put("canonicalCode", cc);
-                m.put("title", cleanTitle);
-                m.put("price", pr);
-                m.put("matchedCompetitors", rInfo == null ? 0 : rInfo.matchedCompsCount());
+                m.put("canonicalCode", rs.getString("cc"));
+                m.put("title", cleanServiceTitle(rs.getString("name")));
+                m.put("price", Math.round(prVal));
+                m.put("matchedCompetitors", rInfo == null ? 0 : rInfo.matchedComps());
                 m.put("selected", true);
                 loadedSelected.put(sid, m);
                 loadedDedupKeys.put(sid, dKey);
             }, appendArg(selectedSvcIds, companyId));
-            // Preserve user's tracked sort_order
             for (long sid : selectedSvcIds) {
                 Map<String, Object> m = loadedSelected.get(sid);
                 if (m != null) {
@@ -566,21 +700,18 @@ public class MiniAppService {
             }
         }
 
-        // Pre-compute diverse top services so they are ALWAYS present in svcMap even before the 45-card UI cap
-        List<ServiceNameMatcher.RankedService> diverseTop = ServiceNameMatcher.selectDiverseTopServices(rankedOwn, svcLimit);
-        Set<Long> priorityIds = new HashSet<>();
-        for (ServiceNameMatcher.RankedService r : diverseTop) priorityIds.add(r.service().id());
-
         Set<String> matchedLegacyCodes = new HashSet<>();
         int addedFromRanked = 0;
-        for (ServiceNameMatcher.RankedService r : rankedOwn) {
-            long sid = r.service().id();
+        for (RankedRow r : rankedOwn) {
+            if (!r.primaryGrade()) continue;
+            long sid = r.serviceId();
             if (svcMap.containsKey(sid)) continue;
-            String cc = r.service().canonicalCode();
-            boolean isLegacySel = selectedSvcIds.isEmpty() && cc != null && selectedLegacyCodes.contains(cc) && !matchedLegacyCodes.contains(cc);
+            String cc = r.canonicalCode();
+            boolean isLegacySel = selectedSvcIds.isEmpty() && cc != null && !cc.isEmpty()
+                    && selectedLegacyCodes.contains(cc) && !matchedLegacyCodes.contains(cc);
             boolean isPriority = priorityIds.contains(sid) || isLegacySel;
             if (addedFromRanked >= 45 && !isPriority) continue;
-            String dKey = ServiceNameMatcher.dedupServiceKey(r.service());
+            String dKey = !r.dedupKey().isEmpty() ? r.dedupKey() : ("ID:" + sid);
             if (addedDedupKeys.contains(dKey)) continue;
             boolean sel = selectedSvcIds.contains(sid);
             if (!sel && isLegacySel && matchedLegacyCodes.add(cc)) {
@@ -590,9 +721,9 @@ public class MiniAppService {
             m.put("serviceId", sid);
             m.put("code", SVC_ROW_PREFIX + sid);
             m.put("canonicalCode", cc == null ? "" : cc);
-            m.put("title", cleanServiceTitle(r.service().name()));
-            m.put("price", r.service().price() == null ? 0L : Math.round(r.service().price()));
-            m.put("matchedCompetitors", r.matchedCompsCount());
+            m.put("title", cleanServiceTitle(r.name()));
+            m.put("price", r.price());
+            m.put("matchedCompetitors", r.matchedComps());
             m.put("selected", sel);
             svcMap.put(sid, m);
             addedDedupKeys.add(dKey);
@@ -611,10 +742,9 @@ public class MiniAppService {
         }
         // Only auto-select defaults if workspace has NO saved services yet (never override user's explicit partial save!)
         if (!onboardingDone && selectedSvcIds.isEmpty() && selectedLegacyCodes.isEmpty() && svcSelCount < svcLimit) {
-            // Prefer diverse top services order (matched > 0 and distinct directions first)
-            for (ServiceNameMatcher.RankedService r : diverseTop) {
+            for (long recId : recommendedOrder) {
                 if (svcSelCount >= svcLimit) break;
-                Map<String, Object> m = svcMap.get(r.service().id());
+                Map<String, Object> m = svcMap.get(recId);
                 if (m != null && !Boolean.TRUE.equals(m.get("selected"))) {
                     m.put("selected", true);
                     svcSelCount++;
@@ -628,6 +758,7 @@ public class MiniAppService {
                 }
             }
         }
+        ws.put("matchingPending", matchingPending);
 
         Map<String, Object> schedule = loadSchedule(workspaceId, city, plan.isDaily());
 
@@ -726,63 +857,71 @@ public class MiniAppService {
         }, cid, like);
     }
 
-    @Transactional
     public Map<String, Object> saveCompetitors(long workspaceId, List<Long> companyIds) {
-        jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
-        Map<String, Object> ws = jdbc.queryForMap(
-                "SELECT company_id, COALESCE(tariff_code,'rhythm') AS tc, COALESCE(extra_competitors_slots,0) AS ex, COALESCE(onboarding_completed, false) AS onb FROM saas.workspaces WHERE id = ?",
-                workspaceId);
-        long ownId = ((Number) ws.get("company_id")).longValue();
-        var plan = resolvePlan(String.valueOf(ws.get("tc")));
-        int limit = plan.compLimit() + ((Number) ws.get("ex")).intValue();
-        boolean onboardingDone = Boolean.TRUE.equals(ws.get("onb"));
-        List<Long> clean = companyIds == null ? List.of() : companyIds.stream().filter(id -> id != null && id > 0 && id != ownId).distinct().toList();
-        if (clean.isEmpty()) throw new IllegalArgumentException("Выберите хотя бы одного конкурента");
-        if (clean.size() > limit) throw new IllegalArgumentException("Лимит вашего тарифа: " + limit + " конкурентов");
+        boolean[] shouldReseed = {false};
+        runInTx(() -> {
+            jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
+            Map<String, Object> ws = jdbc.queryForMap(
+                    "SELECT company_id, COALESCE(tariff_code,'rhythm') AS tc, COALESCE(extra_competitors_slots,0) AS ex, COALESCE(onboarding_completed, false) AS onb FROM saas.workspaces WHERE id = ?",
+                    workspaceId);
+            long ownId = ((Number) ws.get("company_id")).longValue();
+            var plan = resolvePlan(String.valueOf(ws.get("tc")));
+            int limit = plan.compLimit() + ((Number) ws.get("ex")).intValue();
+            boolean onboardingDone = Boolean.TRUE.equals(ws.get("onb"));
+            List<Long> clean = companyIds == null ? List.of() : companyIds.stream().filter(id -> id != null && id > 0 && id != ownId).distinct().toList();
+            if (clean.isEmpty()) throw new IllegalArgumentException("Выберите хотя бы одного конкурента");
+            if (clean.size() > limit) throw new IllegalArgumentException("Лимит вашего тарифа: " + limit + " конкурентов");
 
-        // Validate all selected competitors exist in app.platform_companies (prevents 500 FK error)
-        String in = String.join(",", Collections.nCopies(clean.size(), "?"));
-        Set<Long> validIds = new LinkedHashSet<>(jdbc.query(
-                "SELECT id FROM app.platform_companies WHERE id IN (" + in + ") AND is_active = TRUE",
-                (rs, i) -> rs.getLong("id"), clean.toArray()));
-        List<Long> orderedValid = clean.stream().filter(validIds::contains).toList();
-        if (orderedValid.isEmpty()) throw new IllegalArgumentException("Выбранные конкуренты не найдены в базе");
+            String in = String.join(",", Collections.nCopies(clean.size(), "?"));
+            Set<Long> validIds = new LinkedHashSet<>(jdbc.query(
+                    "SELECT id FROM app.platform_companies WHERE id IN (" + in + ") AND is_active = TRUE",
+                    (rs, i) -> rs.getLong("id"), clean.toArray()));
+            List<Long> orderedValid = clean.stream().filter(validIds::contains).toList();
+            if (orderedValid.isEmpty()) throw new IllegalArgumentException("Выбранные конкуренты не найдены в базе");
 
-        // Look up real distances from competitive graph so we don't zero them out
-        Map<Long, Integer> distByComp = new HashMap<>();
-        String vIn = String.join(",", Collections.nCopies(orderedValid.size(), "?"));
-        Object[] distArgs = new Object[orderedValid.size() + 1];
-        distArgs[0] = ownId;
-        for (int i = 0; i < orderedValid.size(); i++) distArgs[i + 1] = orderedValid.get(i);
-        jdbc.query("""
-                SELECT target_company_id, MIN(COALESCE(ROUND(distance_km * 1000), 0))::int AS dist_m
-                FROM collect.salon_competitor_edges
-                WHERE source_company_id = ? AND target_company_id IN (""" + vIn + """
-                ) GROUP BY target_company_id
-                """, rs -> {
-            distByComp.put(rs.getLong("target_company_id"), rs.getInt("dist_m"));
-        }, distArgs);
+            Map<Long, Integer> distByComp = new HashMap<>();
+            String vIn = String.join(",", Collections.nCopies(orderedValid.size(), "?"));
+            Object[] distArgs = new Object[orderedValid.size() + 1];
+            distArgs[0] = ownId;
+            for (int i = 0; i < orderedValid.size(); i++) distArgs[i + 1] = orderedValid.get(i);
+            jdbc.query("""
+                    SELECT target_company_id, MIN(COALESCE(ROUND(distance_km * 1000), 0))::int AS dist_m
+                    FROM collect.salon_competitor_edges
+                    WHERE source_company_id = ? AND target_company_id IN (""" + vIn + """
+                    ) GROUP BY target_company_id
+                    """, rs -> {
+                distByComp.put(rs.getLong("target_company_id"), rs.getInt("dist_m"));
+            }, distArgs);
 
-        jdbc.update("DELETE FROM saas.tracked_salons WHERE workspace_id = ? AND role = 'COMPETITOR'", workspaceId);
-        int ord = 1;
-        for (long id : orderedValid) {
-            int distM = distByComp.getOrDefault(id, 0);
-            jdbc.update("""
-                    INSERT INTO saas.tracked_salons (workspace_id, company_id, role, distance_m, sort_order, source, is_active)
-                    VALUES (?, ?, 'COMPETITOR', ?, ?, 'MANUAL', true)
-                    ON CONFLICT (workspace_id, company_id) DO UPDATE
-                    SET is_active = true, sort_order = EXCLUDED.sort_order, distance_m = EXCLUDED.distance_m, source = 'MANUAL'
-                    """, workspaceId, id, distM, ord++);
-        }
-        // Refresh auto-seeded services during onboarding ONLY if the user has not explicitly saved manual services yet
-        if (!onboardingDone && !manualServicesSavedWs.contains(workspaceId)) {
-            reseedTrackedServicesForCompetitors(workspaceId, ownId, orderedValid, plan.servicesLimit());
+            jdbc.update("DELETE FROM saas.tracked_salons WHERE workspace_id = ? AND role = 'COMPETITOR'", workspaceId);
+            int ord = 1;
+            for (long id : orderedValid) {
+                int distM = distByComp.getOrDefault(id, 0);
+                jdbc.update("""
+                        INSERT INTO saas.tracked_salons (workspace_id, company_id, role, distance_m, sort_order, source, is_active)
+                        VALUES (?, ?, 'COMPETITOR', ?, ?, 'MANUAL', true)
+                        ON CONFLICT (workspace_id, company_id) DO UPDATE
+                        SET is_active = true, sort_order = EXCLUDED.sort_order, distance_m = EXCLUDED.distance_m, source = 'MANUAL'
+                        """, workspaceId, id, distM, ord++);
+            }
+            markRematchNeededInTx(workspaceId);
+            shouldReseed[0] = !onboardingDone && !manualServicesSavedWs.contains(workspaceId);
+        });
+        if (matchingClient != null) {
+            matchingClient.requestRematch(workspaceId, shouldReseed[0]);
         }
         return getState(workspaceId);
     }
 
-    @Transactional
     public Map<String, Object> saveServices(long workspaceId, List<Long> serviceIds, List<String> canonicalCodes) {
+        runInTx(() -> saveServicesInTx(workspaceId, serviceIds, canonicalCodes));
+        if (matchingClient != null) {
+            matchingClient.requestRematch(workspaceId, false);
+        }
+        return getState(workspaceId);
+    }
+
+    private void saveServicesInTx(long workspaceId, List<Long> serviceIds, List<String> canonicalCodes) {
         jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
         Map<String, Object> ws = jdbc.queryForMap(
                 "SELECT company_id, COALESCE(tariff_code,'rhythm') AS tc FROM saas.workspaces WHERE id = ?",
@@ -849,7 +988,8 @@ public class MiniAppService {
                 }
             }
             markManualServicesSaved(workspaceId);
-            return getState(workspaceId);
+            markRematchNeededInTx(workspaceId);
+            return;
         }
 
         if (pureCodes.isEmpty()) {
@@ -870,44 +1010,56 @@ public class MiniAppService {
                     """, workspaceId, code, title, ord++);
         }
         markManualServicesSaved(workspaceId);
-        return getState(workspaceId);
+        markRematchNeededInTx(workspaceId);
     }
 
-    @Transactional
     public Map<String, Object> saveSchedule(long workspaceId, int reportDayOfWeek, int reportHour, String timezone, Long tgUserId, String tgUsername) {
-        int dow = Math.max(1, Math.min(7, reportDayOfWeek));
-        int hour = Math.max(0, Math.min(23, reportHour));
-        String tz = normalizeTimezone(timezone);
-        if (supportsNotifTimezone()) {
-            jdbc.update("""
-                    INSERT INTO saas.notification_settings (workspace_id, report_day_of_week, report_hour, timezone, channel_telegram, updated_at)
-                    VALUES (?, ?, ?, ?, true, clock_timestamp())
-                    ON CONFLICT (workspace_id) DO UPDATE SET
-                        report_day_of_week = EXCLUDED.report_day_of_week,
-                        report_hour = EXCLUDED.report_hour,
-                        timezone = EXCLUDED.timezone,
-                        channel_telegram = true,
-                        updated_at = clock_timestamp()
-                    """, workspaceId, dow, hour, tz);
-        } else {
-            jdbc.update("""
-                    INSERT INTO saas.notification_settings (workspace_id, report_day_of_week, report_hour, channel_telegram, updated_at)
-                    VALUES (?, ?, ?, true, clock_timestamp())
-                    ON CONFLICT (workspace_id) DO UPDATE SET
-                        report_day_of_week = EXCLUDED.report_day_of_week,
-                        report_hour = EXCLUDED.report_hour,
-                        channel_telegram = true,
-                        updated_at = clock_timestamp()
-                    """, workspaceId, dow, hour);
-        }
-        if (tgUserId != null && tgUserId > 0) {
-            upsertPrimaryTelegramRecipient(workspaceId, tgUserId, tgUsername);
-        }
+        runInTx(() -> {
+            int dow = Math.max(1, Math.min(7, reportDayOfWeek));
+            int hour = Math.max(0, Math.min(23, reportHour));
+            String tz = normalizeTimezone(timezone);
+            if (supportsNotifTimezone()) {
+                jdbc.update("""
+                        INSERT INTO saas.notification_settings (workspace_id, report_day_of_week, report_hour, timezone, channel_telegram, updated_at)
+                        VALUES (?, ?, ?, ?, true, clock_timestamp())
+                        ON CONFLICT (workspace_id) DO UPDATE SET
+                            report_day_of_week = EXCLUDED.report_day_of_week,
+                            report_hour = EXCLUDED.report_hour,
+                            timezone = EXCLUDED.timezone,
+                            channel_telegram = true,
+                            updated_at = clock_timestamp()
+                        """, workspaceId, dow, hour, tz);
+            } else {
+                jdbc.update("""
+                        INSERT INTO saas.notification_settings (workspace_id, report_day_of_week, report_hour, channel_telegram, updated_at)
+                        VALUES (?, ?, ?, true, clock_timestamp())
+                        ON CONFLICT (workspace_id) DO UPDATE SET
+                            report_day_of_week = EXCLUDED.report_day_of_week,
+                            report_hour = EXCLUDED.report_hour,
+                            channel_telegram = true,
+                            updated_at = clock_timestamp()
+                        """, workspaceId, dow, hour);
+            }
+            if (tgUserId != null && tgUserId > 0) {
+                upsertPrimaryTelegramRecipient(workspaceId, tgUserId, tgUsername);
+            }
+        });
         return getState(workspaceId);
     }
 
-    @Transactional
     public Map<String, Object> completeOnboarding(MiniAppPrincipal principal) {
+        long workspaceId = principal.workspaceId();
+        Map<String, Object> authAccess = txTemplate != null
+                ? txTemplate.execute(st -> completeOnboardingInTx(principal))
+                : completeOnboardingInTx(principal);
+        // Call getState strictly AFTER commit so any PixieCore rematch never deadlocks on FOR UPDATE
+        Map<String, Object> state = getState(workspaceId);
+        Map<String, Object> resp = new LinkedHashMap<>(state);
+        resp.put("cabinetAccess", authAccess);
+        return resp;
+    }
+
+    private Map<String, Object> completeOnboardingInTx(MiniAppPrincipal principal) {
         long workspaceId = principal.workspaceId();
         boolean wsV30 = supportsWsV30();
 
@@ -915,16 +1067,22 @@ public class MiniAppService {
         Map<String, Object> wsLock = wsV30
                 ? jdbc.queryForMap("""
                         SELECT COALESCE(onboarding_completed, false) AS onb,
-                               COALESCE(first_report_status, 'NONE') AS frs
+                               COALESCE(first_report_status, 'NONE') AS frs,
+                               COALESCE(tariff_code, 'rhythm') AS tc,
+                               COALESCE(city, 'краснодар') AS city
                         FROM saas.workspaces WHERE id = ? FOR UPDATE
                         """, workspaceId)
                 : jdbc.queryForMap("""
                         SELECT COALESCE(onboarding_completed, false) AS onb,
-                               'NONE' AS frs
+                               'NONE' AS frs,
+                               COALESCE(tariff_code, 'rhythm') AS tc,
+                               COALESCE(city, 'краснодар') AS city
                         FROM saas.workspaces WHERE id = ? FOR UPDATE
                         """, workspaceId);
         boolean wasAlreadyOnboarded = Boolean.TRUE.equals(wsLock.get("onb"));
         String prevReportStatus = String.valueOf(wsLock.get("frs"));
+        PlanInfo plan = resolvePlan(String.valueOf(wsLock.get("tc")));
+        String city = String.valueOf(wsLock.get("city"));
 
         Integer compCnt = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM saas.tracked_salons WHERE workspace_id = ? AND role = 'COMPETITOR' AND is_active = TRUE",
@@ -941,10 +1099,7 @@ public class MiniAppService {
 
         if (wasAlreadyOnboarded && ("QUEUED".equals(prevReportStatus) || "GENERATING".equals(prevReportStatus) || "READY".equals(prevReportStatus))) {
             // Idempotent return on double-tap / retry — do NOT emit duplicate webhook or expire active 6-digit code
-            Map<String, Object> state = getState(workspaceId);
-            Map<String, Object> resp = new LinkedHashMap<>(state);
-            resp.put("cabinetAccess", reuseOrIssueCabinetAuthAccess(principal.userId(), workspaceId, principal.telegramUserId()));
-            return resp;
+            return reuseOrIssueCabinetAuthAccess(principal.userId(), workspaceId, principal.telegramUserId());
         }
         manualServicesSavedWs.remove(workspaceId);
 
@@ -965,11 +1120,7 @@ public class MiniAppService {
         }
 
         Map<String, Object> authAccess = issueCabinetAuthAccess(principal.userId(), workspaceId, principal.telegramUserId());
-        Map<String, Object> state = getState(workspaceId);
-        @SuppressWarnings("unchecked")
-        Map<String, Object> wsMap = (Map<String, Object>) state.get("workspace");
-        @SuppressWarnings("unchecked")
-        Map<String, Object> schedMap = (Map<String, Object>) state.get("schedule");
+        Map<String, Object> schedMap = loadSchedule(workspaceId, city, plan.isDaily());
 
         Long lineflowContactId = loadLineflowContactId(workspaceId);
         Long tgChatId = principal.telegramUserId() != null ? principal.telegramUserId() : loadOwnerTelegramChatId(workspaceId);
@@ -981,7 +1132,7 @@ public class MiniAppService {
         webhookPayload.put("companyId", principal.companyId());
         webhookPayload.put("lineflowContactId", lineflowContactId);
         webhookPayload.put("telegramUserId", tgChatId);
-        webhookPayload.put("tariffCode", wsMap.get("tariffCode"));
+        webhookPayload.put("tariffCode", plan.code());
         webhookPayload.put("competitorsCount", compCnt);
         webhookPayload.put("servicesCount", svcCnt);
         webhookPayload.put("reportDayOfWeek", schedMap.get("reportDayOfWeek"));
@@ -993,23 +1144,22 @@ public class MiniAppService {
         webhookPayload.put("cabinetMagicLinkUrl", authAccess.get("magicLinkUrl"));
         webhookDispatcher.enqueueAndDispatchAsync(eventId, workspaceId, webhookPayload);
 
-        Map<String, Object> resp = new LinkedHashMap<>(state);
-        resp.put("cabinetAccess", authAccess);
-        return resp;
+        return authAccess;
     }
 
-    @Transactional
     public Map<String, Object> resetOnboarding(long workspaceId) {
-        manualServicesSavedWs.remove(workspaceId);
-        if (supportsWsV30()) {
-            jdbc.update("""
-                    UPDATE saas.workspaces
-                    SET onboarding_completed = false, first_report_sent = false, first_report_status = 'NONE', updated_at = clock_timestamp()
-                    WHERE id = ?
-                    """, workspaceId);
-        } else {
-            jdbc.update("UPDATE saas.workspaces SET onboarding_completed = false, updated_at = clock_timestamp() WHERE id = ?", workspaceId);
-        }
+        runInTx(() -> {
+            manualServicesSavedWs.remove(workspaceId);
+            if (supportsWsV30()) {
+                jdbc.update("""
+                        UPDATE saas.workspaces
+                        SET onboarding_completed = false, first_report_sent = false, first_report_status = 'NONE', updated_at = clock_timestamp()
+                        WHERE id = ?
+                        """, workspaceId);
+            } else {
+                jdbc.update("UPDATE saas.workspaces SET onboarding_completed = false, updated_at = clock_timestamp() WHERE id = ?", workspaceId);
+            }
+        });
         return getState(workspaceId);
     }
 
@@ -1120,51 +1270,56 @@ public class MiniAppService {
         return rows.isEmpty() ? null : rows.get(0);
     }
 
-    @Transactional
     public Map<String, Object> switchTariff(long workspaceId, String code) {
-        jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
-        PlanInfo p = findExactPlan(code);
-        if (p == null) {
-            throw new IllegalArgumentException("Неизвестный тариф: " + code);
+        runInTx(() -> {
+            jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
+            PlanInfo p = findExactPlan(code);
+            if (p == null) {
+                throw new IllegalArgumentException("Неизвестный тариф: " + code);
+            }
+            jdbc.update("UPDATE saas.workspaces SET tariff_code = ?, auto_renew = true, status = 'ACTIVE', updated_at = clock_timestamp() WHERE id = ?",
+                    p.code(), workspaceId);
+            Integer extraComp = jdbc.queryForObject(
+                    "SELECT COALESCE(extra_competitors_slots, 0) FROM saas.workspaces WHERE id = ?",
+                    Integer.class, workspaceId);
+            int maxComps = p.compLimit() + (extraComp == null ? 0 : extraComp);
+            jdbc.update("""
+                    UPDATE saas.tracked_salons SET is_active = FALSE
+                    WHERE id IN (
+                        SELECT id FROM saas.tracked_salons
+                        WHERE workspace_id = ? AND role = 'COMPETITOR' AND is_active = TRUE
+                        ORDER BY sort_order ASC, id ASC
+                        OFFSET ?
+                    )
+                    """, workspaceId, maxComps);
+            jdbc.update("""
+                    UPDATE saas.tracked_services SET is_active = FALSE
+                    WHERE id IN (
+                        SELECT id FROM saas.tracked_services
+                        WHERE workspace_id = ? AND is_active = TRUE
+                        ORDER BY sort_order ASC, id ASC
+                        OFFSET ?
+                    )
+                    """, workspaceId, p.servicesLimit());
+            markRematchNeededInTx(workspaceId);
+        });
+        if (matchingClient != null) {
+            matchingClient.requestRematch(workspaceId, false);
         }
-        jdbc.update("UPDATE saas.workspaces SET tariff_code = ?, auto_renew = true, status = 'ACTIVE', updated_at = clock_timestamp() WHERE id = ?",
-                p.code(), workspaceId);
-        Integer extraComp = jdbc.queryForObject(
-                "SELECT COALESCE(extra_competitors_slots, 0) FROM saas.workspaces WHERE id = ?",
-                Integer.class, workspaceId);
-        int maxComps = p.compLimit() + (extraComp == null ? 0 : extraComp);
-        // Soft-deactivate excess tracked competitors & services on downgrade (non-destructive, keeps PDF & Cabinet consistent)
-        jdbc.update("""
-                UPDATE saas.tracked_salons SET is_active = FALSE
-                WHERE id IN (
-                    SELECT id FROM saas.tracked_salons
-                    WHERE workspace_id = ? AND role = 'COMPETITOR' AND is_active = TRUE
-                    ORDER BY sort_order ASC, id ASC
-                    OFFSET ?
-                )
-                """, workspaceId, maxComps);
-        jdbc.update("""
-                UPDATE saas.tracked_services SET is_active = FALSE
-                WHERE id IN (
-                    SELECT id FROM saas.tracked_services
-                    WHERE workspace_id = ? AND is_active = TRUE
-                    ORDER BY sort_order ASC, id ASC
-                    OFFSET ?
-                )
-                """, workspaceId, p.servicesLimit());
         return getState(workspaceId);
     }
 
-    @Transactional
     public Map<String, Object> cancelSubscription(long workspaceId) {
-        jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
-        jdbc.update("""
-                UPDATE saas.workspaces
-                SET auto_renew = false,
-                    status = CASE WHEN status = 'ACTIVE' THEN 'CANCELLED_AT_PERIOD_END' ELSE status END,
-                    updated_at = clock_timestamp()
-                WHERE id = ?
-                """, workspaceId);
+        runInTx(() -> {
+            jdbc.queryForObject("SELECT id FROM saas.workspaces WHERE id = ? FOR UPDATE", Long.class, workspaceId);
+            jdbc.update("""
+                    UPDATE saas.workspaces
+                    SET auto_renew = false,
+                        status = CASE WHEN status = 'ACTIVE' THEN 'CANCELLED_AT_PERIOD_END' ELSE status END,
+                        updated_at = clock_timestamp()
+                    WHERE id = ?
+                    """, workspaceId);
+        });
         return getState(workspaceId);
     }
 
@@ -1232,11 +1387,11 @@ public class MiniAppService {
     }
 
     private void seedDefaults(long workspaceId, long companyId, int compLimit, int svcLimit, String city, String safeTg, Long tgUserId) {
-        reseedInitialCompetitorsAndServices(workspaceId, companyId, compLimit, svcLimit);
+        reseedInitialCompetitors(workspaceId, companyId, compLimit);
         ensureScheduleAndRecipient(workspaceId, city, safeTg, tgUserId);
     }
 
-    private void reseedInitialCompetitorsAndServices(long workspaceId, long companyId, int compLimit, int svcLimit) {
+    private void reseedInitialCompetitors(long workspaceId, long companyId, int compLimit) {
         manualServicesSavedWs.remove(workspaceId);
         jdbc.update("""
                 INSERT INTO saas.tracked_salons (workspace_id, company_id, role, distance_m, sort_order, source, is_active)
@@ -1255,98 +1410,13 @@ public class MiniAppService {
                          e.target_company_id ASC
                 LIMIT ?
                 """, (rs, i) -> new long[]{rs.getLong("target_company_id"), rs.getInt("dist_m")}, companyId, compLimit);
-        List<Long> compIds = new ArrayList<>();
         int ord = 1;
         for (long[] c : comps) {
-            compIds.add(c[0]);
             jdbc.update("""
                     INSERT INTO saas.tracked_salons (workspace_id, company_id, role, distance_m, sort_order, source, is_active)
                     VALUES (?, ?, 'COMPETITOR', ?, ?, 'AUTO', true) ON CONFLICT DO NOTHING
                     """, workspaceId, c[0], (int) c[1], ord++);
         }
-
-        reseedTrackedServicesForCompetitors(workspaceId, companyId, compIds, svcLimit);
-    }
-
-    private void reseedTrackedServicesForCompetitors(long workspaceId, long companyId, List<Long> compIds, int svcLimit) {
-        jdbc.update("DELETE FROM saas.tracked_services WHERE workspace_id = ?", workspaceId);
-        List<ServiceNameMatcher.RankedService> ranked = rankOwnServicesAgainstCompetitors(companyId, compIds);
-        List<ServiceNameMatcher.RankedService> topSvcs = ServiceNameMatcher.selectDiverseTopServices(ranked, svcLimit);
-        boolean hasAnyMatched = topSvcs.stream().anyMatch(r -> r.matchedCompsCount() > 0);
-        boolean hasOwnCol = supportsOwnServiceId();
-        int sOrd = 1;
-        for (ServiceNameMatcher.RankedService sv : topSvcs) {
-            if (hasAnyMatched && sv.matchedCompsCount() <= 0) continue;
-            long sid = sv.service().id();
-            String rowKey = SVC_ROW_PREFIX + sid;
-            String title = cleanServiceTitle(sv.service().name());
-            if (hasOwnCol) {
-                jdbc.update("""
-                        INSERT INTO saas.tracked_services (workspace_id, canonical_code, own_service_id, title_ru, sort_order, is_active)
-                        VALUES (?, ?, ?, ?, ?, true) ON CONFLICT DO NOTHING
-                        """, workspaceId, rowKey, sid, title, sOrd++);
-            } else {
-                jdbc.update("""
-                        INSERT INTO saas.tracked_services (workspace_id, canonical_code, title_ru, sort_order, is_active)
-                        VALUES (?, ?, ?, ?, true) ON CONFLICT DO NOTHING
-                        """, workspaceId, rowKey, title, sOrd++);
-            }
-        }
-    }
-
-    /**
-     * Loads active services of {@code companyId} and {@code compIds} and ranks own services by
-     * maximum confirmed matches via the unified {@link ServiceNameMatcher} v4.0 engine.
-     */
-    private List<ServiceNameMatcher.RankedService> rankOwnServicesAgainstCompetitors(long companyId, List<Long> compIds) {
-        List<Long> allIds = new ArrayList<>();
-        allIds.add(companyId);
-        if (compIds != null) {
-            for (Long cid : compIds) {
-                if (cid != null && cid > 0 && !allIds.contains(cid)) allIds.add(cid);
-            }
-        }
-        String in = String.join(",", Collections.nCopies(allIds.size(), "?"));
-        List<ServiceNameMatcher.Candidate> ownList = new ArrayList<>();
-        Map<Long, List<ServiceNameMatcher.Candidate>> compMap = new LinkedHashMap<>();
-        if (compIds != null) {
-            for (Long cid : compIds) {
-                if (cid != null && cid > 0) compMap.put(cid, new ArrayList<>());
-            }
-        }
-        jdbc.query("""
-                SELECT id, company_id, name, COALESCE(category_name, '') AS cat,
-                       canonical_code, cluster_code,
-                       """ + MID_PRICE_SQL + """
-                       AS price
-                FROM collect.salon_services
-                WHERE company_id IN (""" + in + """
-                ) AND is_active = TRUE
-                  AND (COALESCE(price_min, 0) > 0 OR COALESCE(price_max, 0) > 0)
-                ORDER BY COALESCE(display_order, 9999) ASC, id ASC
-                """, rs -> {
-            double pr = rs.getDouble("price");
-            if (rs.wasNull() || pr <= 0) return;
-            long cid = rs.getLong("company_id");
-            var cand = new ServiceNameMatcher.Candidate(
-                    rs.getLong("id"),
-                    rs.getString("name"),
-                    rs.getString("cat"),
-                    rs.getString("canonical_code"),
-                    rs.getString("cluster_code"),
-                    pr
-            );
-            if (cid == companyId) {
-                ownList.add(cand);
-            } else if (compMap.containsKey(cid)) {
-                compMap.get(cid).add(cand);
-            }
-        }, allIds.toArray());
-
-        Set<String> anchorCodes = new HashSet<>(jdbc.queryForList(
-                "SELECT DISTINCT canonical_code FROM collect.service_taxonomy WHERE COALESCE(is_anchor, FALSE) = TRUE",
-                String.class));
-        return ServiceNameMatcher.rankOwnServices(ownList, compMap, anchorCodes);
     }
 
     private void ensureScheduleAndRecipient(long workspaceId, String city, String safeTg, Long tgUserId) {
@@ -1483,6 +1553,11 @@ public class MiniAppService {
             manualServicesSavedWs.remove(wid);
             jdbc.update("DELETE FROM saas.tracked_salons WHERE workspace_id = ? AND role = 'COMPETITOR'", wid);
             jdbc.update("DELETE FROM saas.tracked_services WHERE workspace_id = ?", wid);
+            jdbc.update("DELETE FROM saas.anchor_pairs WHERE workspace_id = ?", wid);
+            if (supportsV31Matching()) {
+                jdbc.update("DELETE FROM saas.workspace_service_ranks WHERE workspace_id = ?", wid);
+                jdbc.update("UPDATE saas.workspaces SET rematch_needed = TRUE, rematched_at = NULL, matched_competitors_sig = NULL WHERE id = ?", wid);
+            }
             jdbc.update("UPDATE saas.magic_links SET used_at = clock_timestamp() WHERE workspace_id = ? AND used_at IS NULL", wid);
             if (supportsWsV30()) {
                 updated += jdbc.update("""
