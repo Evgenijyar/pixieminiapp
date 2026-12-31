@@ -6,14 +6,18 @@
 <meta name="color-scheme" content="light">
 <script>
 try {
+  localStorage.removeItem('pixie-miniapp-theme');
   var tg = window.Telegram && window.Telegram.WebApp;
-  var saved = localStorage.getItem('pixie-miniapp-theme');
-  var theme = (saved === 'dark' || saved === 'light')
-    ? saved
-    : ((tg && tg.colorScheme === 'dark') ? 'dark' : 'light');
+  var sysDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  var theme = (tg && (tg.colorScheme === 'dark' || tg.colorScheme === 'light'))
+    ? tg.colorScheme
+    : (sysDark ? 'dark' : 'light');
   document.documentElement.dataset.theme = theme;
   document.documentElement.dataset.palette = 'indigo-mint';
   document.querySelector('meta[name="color-scheme"]').content = theme;
+  if (tg && tg.viewportStableHeight) {
+    document.documentElement.style.setProperty('--tg-viewport-stable-height', tg.viewportStableHeight + 'px');
+  }
 } catch (e) {}
 </script>
 <title>Пикси · Telegram Mini App</title>
@@ -21,13 +25,13 @@ try {
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=3.0.0">
+<link rel="stylesheet" href="style.css?v=4.0.0">
 </head>
 <body>
-  <div id="app" class="mini-shell">
+  <main id="app" class="mini-shell">
     <div class="card"><div class="muted">Подключение к Пикси…</div></div>
-  </div>
+  </main>
   <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
-  <script src="miniapp.js?v=3.1.0"></script>
+  <script src="miniapp.js?v=4.0.0"></script>
 </body>
 </html>

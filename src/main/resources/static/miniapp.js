@@ -6,59 +6,91 @@
   const tg = window.Telegram && window.Telegram.WebApp;
   if (tg) { tg.ready(); tg.expand(); }
 
-  function applyTheme(next, persist) {
+  const ICON_ARROW_LEFT = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>';
+  const ICON_ARROW_RIGHT = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>';
+  const ICON_CHECK = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
+
+  let isConsoleChrome = false;
+
+  function resolveSystemTheme() {
+    if (tg && (tg.colorScheme === 'dark' || tg.colorScheme === 'light')) return tg.colorScheme;
+    return (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
+  }
+
+  function syncTelegramChrome() {
+    const t = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+    try {
+      if (tg && tg.setBackgroundColor) tg.setBackgroundColor(t === 'dark' ? '#111021' : '#F6F5FC');
+      if (tg && tg.setHeaderColor) {
+        if (isConsoleChrome) tg.setHeaderColor(t === 'dark' ? '#17152B' : '#1E1C38');
+        else tg.setHeaderColor(t === 'dark' ? '#111021' : '#F6F5FC');
+      }
+    } catch (_) {}
+  }
+
+  function applyTheme(next) {
     const t = next === 'dark' ? 'dark' : 'light';
     document.documentElement.dataset.theme = t;
     document.documentElement.dataset.palette = 'indigo-mint';
     const meta = document.querySelector('meta[name="color-scheme"]');
     if (meta) meta.content = t;
-    if (persist) { try { localStorage.setItem('pixie-miniapp-theme', t); } catch (_) {} }
-    try {
-      if (tg && tg.setHeaderColor) tg.setHeaderColor(t === 'dark' ? '#17152B' : '#1E1C38');
-      if (tg && tg.setBackgroundColor) tg.setBackgroundColor(t === 'dark' ? '#111021' : '#F6F5FC');
-    } catch (_) {}
+    syncTelegramChrome();
   }
-  applyTheme(document.documentElement.dataset.theme || 'light', false);
+  applyTheme(resolveSystemTheme());
 
-  function themeIconSvg() {
-    const isDark = document.documentElement.dataset.theme === 'dark';
-    return isDark
-      ? '<svg viewBox="0 0 24 24" fill="none" stroke="#F2B05E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/><line x1="6.34" y1="17.66" x2="4.93" y2="19.07"/><line x1="19.07" y1="4.93" x2="17.66" y2="17.66"/></svg>'
-      : '<svg viewBox="0 0 24 24" fill="none" stroke="#2CE5A7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+  if (tg && typeof tg.onEvent === 'function') {
+    tg.onEvent('themeChanged', () => applyTheme(resolveSystemTheme()));
+    tg.onEvent('viewportChanged', () => {
+      if (tg.viewportStableHeight) {
+        document.documentElement.style.setProperty('--tg-viewport-stable-height', tg.viewportStableHeight + 'px');
+      }
+    });
+  }
+  if (window.matchMedia) {
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+      if (!(tg && (tg.colorScheme === 'dark' || tg.colorScheme === 'light'))) {
+        applyTheme(resolveSystemTheme());
+      }
+    });
   }
 
-  function renderBrandBanner(ws, subtitle, stepNum) {
-    const dots = stepNum
-      ? `<div class="step-bar"><div class="step-dot ${stepNum >= 1 ? 'done' : ''}"></div><div class="step-dot ${stepNum >= 2 ? 'done' : ''}"></div><div class="step-dot ${stepNum >= 3 ? 'done' : ''}"></div></div>`
-      : '';
+  function renderWizardHeader(stepNum, title, counterText, isEditMode) {
+    const stepLabel = isEditMode ? 'Настройка' : `Шаг ${stepNum} из 3`;
+    const dots = isEditMode
+      ? ''
+      : `<div class="step-bar" role="progressbar" aria-valuenow="${stepNum}" aria-valuemin="1" aria-valuemax="3" aria-label="Шаг ${stepNum} из 3">
+           <div class="step-dot ${stepNum >= 1 ? 'done' : ''}"></div>
+           <div class="step-dot ${stepNum >= 2 ? 'done' : ''}"></div>
+           <div class="step-dot ${stepNum >= 3 ? 'done' : ''}"></div>
+         </div>`;
     return `
-      <div class="brand-banner">
-        <div class="brand-row">
-          <div class="brand-left">
-            <img class="brand-avatar" src="${esc(urlOf(ws.mascotAsset))}" alt="Пикси">
-            <div style="min-width:0;">
-              <div class="brand-title">${esc(ws.salonName)} <span class="brand-badge">AI</span></div>
-              <div class="brand-sub">${esc(subtitle)}</div>
-            </div>
+      <header class="wizard-header">
+        <div class="wizard-header-top">
+          <div class="wizard-title-group">
+            <span class="wizard-step-label">${esc(stepLabel)}</span>
+            <h1 class="wizard-title" tabindex="-1">${esc(title)}</h1>
           </div>
-          <button type="button" class="theme-toggle-pill" id="btnThemeToggle" aria-label="Переключить тему">${themeIconSvg()}</button>
+          ${counterText ? `<span class="badge wizard-counter" id="wCounter">${esc(counterText)}</span>` : ''}
         </div>
         ${dots}
-      </div>
+      </header>
     `;
   }
 
-  function bindThemeToggle(rerenderFn) {
-    const btn = document.getElementById('btnThemeToggle');
-    if (btn) {
-      btn.addEventListener('click', () => {
-        haptic('light');
-        const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-        applyTheme(next, true);
-        btn.innerHTML = themeIconSvg();
-        if (rerenderFn) rerenderFn();
-      });
-    }
+  function renderBrandBanner(ws, subtitle) {
+    return `
+      <header class="brand-banner">
+        <div class="brand-row">
+          <div class="brand-left">
+            <img class="brand-avatar" src="${esc(urlOf(ws.mascotAsset))}" alt="Пикси" width="42" height="42">
+            <div style="min-width:0;">
+              <h1 class="brand-title" tabindex="-1">${esc(ws.salonName)}</h1>
+              <div class="brand-sub">${esc(subtitle)}</div>
+            </div>
+          </div>
+        </div>
+      </header>
+    `;
   }
 
   const DAYS_RU = [
@@ -85,7 +117,7 @@
 
   let jwt = null;
   let state = null;
-  let wizardStep = 1;
+  let wizardStep = 0; // 0 = Welcome, 1 = Competitors, 2 = Services, 3 = Schedule
   let editReturnToConsole = false;
   let activeTab = 'home';
   let selectedCompIds = new Set();
@@ -99,11 +131,26 @@
   let devMode = false;
   let searchTimer = null;
   let searchReqSeq = 0;
+  let isSaving = false;
 
   const esc = (s) => s == null ? '' : String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
   const haptic = (kind = 'light') => { try { if (tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred(kind); } catch (_) {} };
   let tTimer = null;
   const toast = (m) => { toastEl.textContent = m; toastEl.hidden = false; clearTimeout(tTimer); tTimer = setTimeout(() => toastEl.hidden = true, 3000); };
+
+  function cancelPendingSearch() {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+    searchReqSeq++;
+  }
+
+  function finishTransition(opts = {}) {
+    if (opts.resetScroll) window.scrollTo({ top: 0, behavior: 'auto' });
+    if (opts.focusHeading) {
+      const h = app.querySelector('h1');
+      if (h) { try { h.focus({ preventScroll: true }); } catch (_) {} }
+    }
+  }
 
   async function api(url, opts = {}) {
     const res = await fetch(urlOf(url), {
@@ -142,61 +189,185 @@
     return `${d.full}, ${hh}`;
   }
 
+  function buildCompRowHtml(c, compLimit) {
+    const chk = selectedCompIds.has(c.companyId);
+    const dis = !chk && selectedCompIds.size >= compLimit;
+    return `<label class="item-row ${chk ? 'checked' : ''}">
+      <div style="min-width:0;">
+        <strong>${esc(c.name)}</strong>
+        <div class="muted" style="font-size:12px;">${esc(c.address)}</div>
+        <div class="rating-meta">${formatRatingLine(c)}</div>
+      </div>
+      <input type="checkbox" data-cid="${c.companyId}" ${chk ? 'checked' : ''} ${dis ? 'disabled' : ''}>
+    </label>`;
+  }
+
+  function buildSvcRowHtml(s, svcLimit) {
+    const chk = selectedSvcIds.has(s.serviceId);
+    const dis = !chk && selectedSvcIds.size >= svcLimit;
+    return `<label class="item-row ${chk ? 'checked' : ''}">
+      <div style="min-width:0;">
+        <strong>${esc(s.title)}</strong>
+        <div class="muted" style="font-size:12px;">${Number(s.price).toLocaleString('ru-RU')} ₽</div>
+      </div>
+      <input type="checkbox" data-sid="${s.serviceId}" ${chk ? 'checked' : ''} ${dis ? 'disabled' : ''}>
+    </label>`;
+  }
+
+  function syncStep1UI(compLimit) {
+    const cnt = selectedCompIds.size;
+    const counter = document.getElementById('wCounter');
+    if (counter) counter.textContent = `${cnt} из ${compLimit}`;
+    const nextBtn = document.getElementById('btnNext1');
+    if (nextBtn) nextBtn.disabled = isSaving || cnt === 0;
+    const list = document.getElementById('wCompList');
+    if (list) {
+      list.querySelectorAll('input[data-cid]').forEach(cb => {
+        const id = Number(cb.dataset.cid);
+        const chk = selectedCompIds.has(id);
+        cb.checked = chk;
+        cb.disabled = !chk && cnt >= compLimit;
+        const row = cb.closest('.item-row');
+        if (row) row.classList.toggle('checked', chk);
+      });
+    }
+  }
+
+  function syncStep2UI(svcLimit) {
+    const cnt = selectedSvcIds.size;
+    const counter = document.getElementById('wCounter');
+    if (counter) counter.textContent = `${cnt} из ${svcLimit}`;
+    const nextBtn = document.getElementById('btnNext2');
+    if (nextBtn) nextBtn.disabled = isSaving || cnt === 0;
+    const list = document.getElementById('wSvcList');
+    if (list) {
+      list.querySelectorAll('input[data-sid]').forEach(cb => {
+        const id = Number(cb.dataset.sid);
+        const chk = selectedSvcIds.has(id);
+        cb.checked = chk;
+        cb.disabled = !chk && cnt >= svcLimit;
+        const row = cb.closest('.item-row');
+        if (row) row.classList.toggle('checked', chk);
+      });
+    }
+  }
+
   function render() {
     if (!state) return;
     const ws = state.workspace;
     if (!ws.onboardingCompleted) {
       editReturnToConsole = false;
-      renderWizard();
+      renderWizard({ resetScroll: true });
     } else {
-      renderConsole();
+      renderConsole({ resetScroll: true });
     }
   }
 
-  function renderWizard() {
+  function renderWelcome(ws, compLimit, svcLimit, transitionOpts = {}) {
+    isConsoleChrome = false;
+    syncTelegramChrome();
+    app.classList.add('is-welcome');
+
+    const schedStepDesc = ws.isDaily
+      ? 'Укажите удобное время ежедневной отправки отчёта в Telegram'
+      : 'Укажите удобный день и время получения отчётов в Telegram';
+
+    app.innerHTML = `
+      <div class="welcome-screen">
+        <div class="welcome-hero">
+          <div class="welcome-mascot-wrap">
+            <img class="welcome-mascot" src="${esc(urlOf('/assets/pixie/pixie_welcome.png?v=4.0.0'))}" alt="Пикси" width="152" height="152" fetchpriority="high" decoding="async">
+          </div>
+          <h1 class="welcome-title" tabindex="-1">Привет! Я Пикси</h1>
+          <p class="welcome-sub">Настроим мониторинг конкурентов для «${esc(ws.salonName)}» за 3 шага</p>
+        </div>
+
+        <ol class="card welcome-steps" aria-label="Шаги настройки">
+          <li class="welcome-step">
+            <span class="welcome-step-num" aria-hidden="true">1</span>
+            <div class="welcome-step-body">
+              <strong>Конкуренты</strong>
+              <span>Выберите до ${compLimit} салонов рядом, с кем будем сравнивать цены и загрузку</span>
+            </div>
+          </li>
+          <li class="welcome-step">
+            <span class="welcome-step-num" aria-hidden="true">2</span>
+            <div class="welcome-step-body">
+              <strong>Ключевые услуги</strong>
+              <span>Отметьте до ${svcLimit} позиций вашего прайса для отслеживания</span>
+            </div>
+          </li>
+          <li class="welcome-step">
+            <span class="welcome-step-num" aria-hidden="true">3</span>
+            <div class="welcome-step-body">
+              <strong>Расписание отчётов</strong>
+              <span>${esc(schedStepDesc)}</span>
+            </div>
+          </li>
+        </ol>
+
+        <button type="button" class="primary btn-cta-welcome" id="btnStartWizard">
+          Начать ${ICON_ARROW_RIGHT}
+        </button>
+      </div>
+    `;
+
+    document.getElementById('btnStartWizard').addEventListener('click', () => {
+      haptic('medium');
+      wizardStep = 1;
+      renderWizard({ resetScroll: true, focusHeading: true });
+    });
+
+    finishTransition(transitionOpts);
+  }
+
+  function renderWizard(transitionOpts = {}) {
+    cancelPendingSearch();
+    isSaving = false;
     const ws = state.workspace;
     const compLimit = ws.competitorsLimit || 5;
     const svcLimit = ws.servicesLimit || 10;
 
-    if (wizardStep === 1) {
+    if (wizardStep === 0 && !editReturnToConsole) {
+      renderWelcome(ws, compLimit, svcLimit, transitionOpts);
+      return;
+    }
+
+    isConsoleChrome = false;
+    syncTelegramChrome();
+    app.classList.remove('is-welcome');
+
+    if (wizardStep <= 1) {
+      wizardStep = 1;
       const allComps = [...(state.competitorCandidates || [])];
       for (const ex of extraSearchedComps) {
         if (!allComps.some(c => c.companyId === ex.companyId)) allComps.unshift(ex);
       }
       app.innerHTML = `
-        ${renderBrandBanner(ws, `Шаг 1 из 3 · Конкуренты (${selectedCompIds.size} из ${compLimit})`, 1)}
+        ${renderWizardHeader(1, 'Конкуренты', `${selectedCompIds.size} из ${compLimit}`, editReturnToConsole)}
         <div class="card">
-          <input type="search" id="wSearch" placeholder="Найти салон по всему городу (от 2 букв)…">
+          <input type="search" id="wSearch" placeholder="Найти салон по всему городу (от 2 букв)…" aria-label="Поиск салона по всему городу">
           <div id="wSearchBox" style="display:flex; flex-direction:column; gap:8px;"></div>
           <div id="wCompList" style="display:flex; flex-direction:column; gap:8px;">
-            ${allComps.map(c => {
-              const chk = selectedCompIds.has(c.companyId);
-              const dis = !chk && selectedCompIds.size >= compLimit;
-              return `<label class="item-row ${chk ? 'checked' : ''}">
-                <div>
-                  <strong>${esc(c.name)}</strong>
-                  <div class="muted" style="font-size:12px;">${esc(c.address)}</div>
-                  <div class="rating-meta">${formatRatingLine(c)}</div>
-                </div>
-                <input type="checkbox" data-cid="${c.companyId}" ${chk ? 'checked' : ''} ${dis ? 'disabled' : ''}>
-              </label>`;
-            }).join('')}
+            ${allComps.map(c => buildCompRowHtml(c, compLimit)).join('')}
           </div>
         </div>
         <div class="bottom-bar"><div class="bottom-inner">
-          ${editReturnToConsole ? '<button type="button" id="btnCancelEdit">Назад</button>' : ''}
-          <button type="button" class="primary full" id="btnNext1" ${selectedCompIds.size === 0 ? 'disabled' : ''}>${editReturnToConsole ? 'Сохранить конкурентов' : 'Всё верно, далее →'}</button>
+          ${editReturnToConsole ? `<button type="button" class="btn-back-circle" id="btnCancelEdit" aria-label="Назад">${ICON_ARROW_LEFT}</button>` : ''}
+          <button type="button" class="primary btn-cta" id="btnNext1" ${selectedCompIds.size === 0 ? 'disabled' : ''}>
+            ${editReturnToConsole ? `Сохранить ${ICON_CHECK}` : `Далее ${ICON_ARROW_RIGHT}`}
+          </button>
         </div></div>
       `;
 
-      bindThemeToggle();
       document.getElementById('wCompList').addEventListener('change', (e) => {
+        if (isSaving) return;
         const cb = e.target.closest('input[data-cid]');
         if (!cb) return;
         haptic('light');
         const id = Number(cb.dataset.cid);
         if (cb.checked) selectedCompIds.add(id); else selectedCompIds.delete(id);
-        renderWizard();
+        syncStep1UI(compLimit);
       });
 
       document.getElementById('wSearch').addEventListener('input', (e) => {
@@ -211,24 +382,32 @@
             if (reqId !== searchReqSeq) return;
             box.innerHTML = found.map(c => `
               <div class="item-row">
-                <div>
+                <div style="min-width:0;">
                   <strong>${esc(c.name)}</strong>
                   <div class="muted" style="font-size:12px;">${esc(c.address)}</div>
                   <div class="rating-meta">${formatRatingLine(c)}</div>
                 </div>
-                <button type="button" class="primary" style="padding:6px 10px; font-size:12px;" data-add-found="${c.companyId}">+</button>
+                <button type="button" class="primary btn-add-mini" data-add-found="${c.companyId}" aria-label="Добавить ${esc(c.name)}">+</button>
               </div>
             `).join('') || '<div class="muted" style="font-size:12px;">Ничего не найдено по вашему профилю</div>';
             box.querySelectorAll('[data-add-found]').forEach(b => {
               b.addEventListener('click', () => {
+                if (isSaving) return;
                 const id = Number(b.dataset.addFound);
                 if (selectedCompIds.has(id)) { toast('Этот конкурент уже выбран'); return; }
                 if (selectedCompIds.size >= compLimit) { toast(`Лимит тарифа: ${compLimit} конкурентов`); return; }
                 haptic('light');
                 const item = found.find(x => x.companyId === id);
-                if (item && !extraSearchedComps.some(x => x.companyId === id)) extraSearchedComps.push(item);
                 selectedCompIds.add(id);
-                renderWizard();
+                if (item && !allComps.some(x => x.companyId === id)) {
+                  extraSearchedComps.push(item);
+                  allComps.unshift(item);
+                  const list = document.getElementById('wCompList');
+                  if (list) list.insertAdjacentHTML('afterbegin', buildCompRowHtml(item, compLimit));
+                }
+                const searchRow = b.closest('.item-row');
+                if (searchRow) searchRow.remove();
+                syncStep1UI(compLimit);
               });
             });
           } catch (err) { if (reqId === searchReqSeq) toast(err.message); }
@@ -236,25 +415,40 @@
       });
 
       const cBtn = document.getElementById('btnCancelEdit');
-      if (cBtn) cBtn.addEventListener('click', () => { editReturnToConsole = false; syncSelections(); renderConsole(); });
+      if (cBtn) cBtn.addEventListener('click', () => {
+        if (isSaving) return;
+        cancelPendingSearch();
+        editReturnToConsole = false;
+        syncSelections();
+        renderConsole({ resetScroll: true, focusHeading: true });
+      });
 
       document.getElementById('btnNext1').addEventListener('click', async () => {
         const btn = document.getElementById('btnNext1');
-        if (btn.disabled) return;
+        if (isSaving || btn.disabled) return;
+        isSaving = true;
+        cancelPendingSearch();
         btn.disabled = true;
+        if (cBtn) cBtn.disabled = true;
         try {
           haptic('medium');
           state = await api('/api/miniapp/competitors', { method: 'PUT', body: JSON.stringify({ companyIds: Array.from(selectedCompIds) }) });
+          isSaving = false;
           syncSelections();
           if (editReturnToConsole) {
             editReturnToConsole = false;
             toast('Конкуренты обновлены');
-            renderConsole();
+            renderConsole({ resetScroll: true, focusHeading: true });
           } else {
             wizardStep = 2;
-            renderWizard();
+            renderWizard({ resetScroll: true, focusHeading: true });
           }
-        } catch (err) { btn.disabled = false; toast(err.message); }
+        } catch (err) {
+          isSaving = false;
+          btn.disabled = selectedCompIds.size === 0;
+          if (cBtn) cBtn.disabled = false;
+          toast(err.message);
+        }
       });
 
     } else if (wizardStep === 2) {
@@ -263,35 +457,30 @@
         if (!allSvcs.some(s => s.serviceId === ex.serviceId)) allSvcs.unshift(ex);
       }
       app.innerHTML = `
-        ${renderBrandBanner(ws, `Шаг 2 из 3 · Услуги (${selectedSvcIds.size} из ${svcLimit})`, 2)}
+        ${renderWizardHeader(2, 'Услуги', `${selectedSvcIds.size} из ${svcLimit}`, editReturnToConsole)}
         <div class="card">
-          <input type="search" id="wSvcSearch" placeholder="Найти услугу в вашем прайсе (от 2 букв)…">
+          <input type="search" id="wSvcSearch" placeholder="Найти услугу в вашем прайсе (от 2 букв)…" aria-label="Поиск услуги в вашем прайсе">
           <div id="wSvcSearchBox" style="display:flex; flex-direction:column; gap:8px;"></div>
           <div id="wSvcList" style="display:flex; flex-direction:column; gap:8px;">
-            ${allSvcs.map(s => {
-              const chk = selectedSvcIds.has(s.serviceId);
-              const dis = !chk && selectedSvcIds.size >= svcLimit;
-              return `<label class="item-row ${chk ? 'checked' : ''}">
-                <div><strong>${esc(s.title)}</strong><div class="muted" style="font-size:12px;">${Number(s.price).toLocaleString('ru-RU')} ₽</div></div>
-                <input type="checkbox" data-sid="${s.serviceId}" ${chk ? 'checked' : ''} ${dis ? 'disabled' : ''}>
-              </label>`;
-            }).join('')}
+            ${allSvcs.map(s => buildSvcRowHtml(s, svcLimit)).join('')}
           </div>
         </div>
         <div class="bottom-bar"><div class="bottom-inner">
-          <button type="button" id="btnBack2">← Назад</button>
-          <button type="button" class="primary full" id="btnNext2" ${selectedSvcIds.size === 0 ? 'disabled' : ''}>${editReturnToConsole ? 'Сохранить услуги' : 'Далее →'}</button>
+          <button type="button" class="btn-back-circle" id="btnBack2" aria-label="Назад">${ICON_ARROW_LEFT}</button>
+          <button type="button" class="primary btn-cta" id="btnNext2" ${selectedSvcIds.size === 0 ? 'disabled' : ''}>
+            ${editReturnToConsole ? `Сохранить ${ICON_CHECK}` : `Далее ${ICON_ARROW_RIGHT}`}
+          </button>
         </div></div>
       `;
 
-      bindThemeToggle();
       document.getElementById('wSvcList').addEventListener('change', (e) => {
+        if (isSaving) return;
         const cb = e.target.closest('input[data-sid]');
         if (!cb) return;
         haptic('light');
         const sid = Number(cb.dataset.sid);
         if (cb.checked) selectedSvcIds.add(sid); else selectedSvcIds.delete(sid);
-        renderWizard();
+        syncStep2UI(svcLimit);
       });
 
       document.getElementById('wSvcSearch').addEventListener('input', (e) => {
@@ -306,47 +495,69 @@
             if (reqId !== searchReqSeq) return;
             box.innerHTML = found.map(s => `
               <div class="item-row">
-                <div><strong>${esc(s.title)}</strong><div class="muted" style="font-size:12px;">${Number(s.price).toLocaleString('ru-RU')} ₽</div></div>
-                <button type="button" class="primary" style="padding:6px 10px; font-size:12px;" data-add-svc="${s.serviceId}">+</button>
+                <div style="min-width:0;"><strong>${esc(s.title)}</strong><div class="muted" style="font-size:12px;">${Number(s.price).toLocaleString('ru-RU')} ₽</div></div>
+                <button type="button" class="primary btn-add-mini" data-add-svc="${s.serviceId}" aria-label="Добавить ${esc(s.title)}">+</button>
               </div>
             `).join('') || '<div class="muted" style="font-size:12px;">Услуга не найдена в вашем прайсе</div>';
             box.querySelectorAll('[data-add-svc]').forEach(b => {
               b.addEventListener('click', () => {
+                if (isSaving) return;
                 const sid = Number(b.dataset.addSvc);
+                if (selectedSvcIds.has(sid)) { toast('Эта услуга уже выбрана'); return; }
                 if (selectedSvcIds.size >= svcLimit) { toast(`Лимит тарифа: ${svcLimit} услуг`); return; }
                 haptic('light');
                 const item = found.find(x => x.serviceId === sid);
-                if (item && !extraSearchedSvcs.some(x => x.serviceId === sid)) extraSearchedSvcs.push(item);
                 selectedSvcIds.add(sid);
-                renderWizard();
+                if (item && !allSvcs.some(x => x.serviceId === sid)) {
+                  extraSearchedSvcs.push(item);
+                  allSvcs.unshift(item);
+                  const list = document.getElementById('wSvcList');
+                  if (list) list.insertAdjacentHTML('afterbegin', buildSvcRowHtml(item, svcLimit));
+                }
+                const searchRow = b.closest('.item-row');
+                if (searchRow) searchRow.remove();
+                syncStep2UI(svcLimit);
               });
             });
           } catch (err) { if (reqId === searchReqSeq) toast(err.message); }
         }, 250);
       });
 
-      document.getElementById('btnBack2').addEventListener('click', () => {
-        if (editReturnToConsole) { editReturnToConsole = false; syncSelections(); renderConsole(); }
-        else { wizardStep = 1; renderWizard(); }
+      const backBtn2 = document.getElementById('btnBack2');
+      backBtn2.addEventListener('click', () => {
+        if (isSaving) return;
+        cancelPendingSearch();
+        haptic('light');
+        if (editReturnToConsole) { editReturnToConsole = false; syncSelections(); renderConsole({ resetScroll: true, focusHeading: true }); }
+        else { wizardStep = 1; renderWizard({ resetScroll: true, focusHeading: true }); }
       });
 
       document.getElementById('btnNext2').addEventListener('click', async () => {
         const btn = document.getElementById('btnNext2');
-        if (btn.disabled) return;
+        if (isSaving || btn.disabled) return;
+        isSaving = true;
+        cancelPendingSearch();
         btn.disabled = true;
+        backBtn2.disabled = true;
         try {
           haptic('medium');
           state = await api('/api/miniapp/services', { method: 'PUT', body: JSON.stringify({ serviceIds: Array.from(selectedSvcIds) }) });
+          isSaving = false;
           syncSelections();
           if (editReturnToConsole) {
             editReturnToConsole = false;
             toast('Услуги обновлены');
-            renderConsole();
+            renderConsole({ resetScroll: true, focusHeading: true });
           } else {
             wizardStep = 3;
-            renderWizard();
+            renderWizard({ resetScroll: true, focusHeading: true });
           }
-        } catch (err) { btn.disabled = false; toast(err.message); }
+        } catch (err) {
+          isSaving = false;
+          btn.disabled = selectedSvcIds.size === 0;
+          backBtn2.disabled = false;
+          toast(err.message);
+        }
       });
 
     } else if (wizardStep === 3) {
@@ -360,53 +571,65 @@
       const tzOptions = tzInList ? TIMEZONES : [{ id: schedTz, label: schedTz }, ...TIMEZONES];
 
       app.innerHTML = `
-        ${renderBrandBanner(ws, 'Шаг 3 из 3 · Расписание отчётов', 3)}
+        ${renderWizardHeader(3, 'Расписание отчётов', '', editReturnToConsole)}
         <div class="card">
           ${ws.isDaily
             ? `<div class="badge badge-ok" style="align-self:flex-start;">Тариф «Горизонт» · отчёт каждый день</div>`
             : `
               <div class="field-label">День получения регулярного отчёта</div>
               <div class="day-grid" id="wDayGrid">
-                ${DAYS_RU.map(d => `<button type="button" class="day-btn ${d.id === schedDay ? 'active' : ''}" data-day="${d.id}">${d.short}</button>`).join('')}
+                ${DAYS_RU.map(d => `<button type="button" class="day-btn ${d.id === schedDay ? 'active' : ''}" data-day="${d.id}" aria-pressed="${d.id === schedDay}" aria-label="${d.full}">${d.short}</button>`).join('')}
               </div>
             `}
-          <div class="field-label">Время доставки в Telegram</div>
+          <label class="field-label" for="wHourSel">Время доставки в Telegram</label>
           <select id="wHourSel">
             ${hours.map(h => `<option value="${h}" ${h === schedHour ? 'selected' : ''}>${String(h).padStart(2, '0')}:00</option>`).join('')}
           </select>
-          <div class="field-label">Часовой пояс</div>
+          <label class="field-label" for="wTzSel">Часовой пояс</label>
           <select id="wTzSel">
             ${tzOptions.map(t => `<option value="${esc(t.id)}" ${t.id === schedTz ? 'selected' : ''}>${esc(t.label)}</option>`).join('')}
           </select>
         </div>
         <div class="bottom-bar"><div class="bottom-inner">
-          <button type="button" id="btnBack3">← Назад</button>
-          <button type="button" class="primary full" id="btnFinish3">${editReturnToConsole ? 'Сохранить расписание' : 'Запустить Пикси ✓'}</button>
+          <button type="button" class="btn-back-circle" id="btnBack3" aria-label="Назад">${ICON_ARROW_LEFT}</button>
+          <button type="button" class="primary btn-cta" id="btnFinish3">
+            ${editReturnToConsole ? `Сохранить ${ICON_CHECK}` : `Запустить Пикси ${ICON_CHECK}`}
+          </button>
         </div></div>
       `;
 
-      bindThemeToggle();
       const dg = document.getElementById('wDayGrid');
       if (dg) {
         dg.addEventListener('click', (e) => {
+          if (isSaving) return;
           const btn = e.target.closest('button[data-day]');
           if (!btn) return;
           haptic('light');
           schedDay = Number(btn.dataset.day);
-          renderWizard();
+          dg.querySelectorAll('button[data-day]').forEach(b => {
+            const active = Number(b.dataset.day) === schedDay;
+            b.classList.toggle('active', active);
+            b.setAttribute('aria-pressed', String(active));
+          });
         });
       }
       document.getElementById('wHourSel').addEventListener('change', (e) => { schedHour = Number(e.target.value); });
       document.getElementById('wTzSel').addEventListener('change', (e) => { schedTz = e.target.value; });
 
-      document.getElementById('btnBack3').addEventListener('click', () => {
-        if (editReturnToConsole) { editReturnToConsole = false; syncSelections(); renderConsole(); }
-        else { wizardStep = 2; renderWizard(); }
+      const backBtn3 = document.getElementById('btnBack3');
+      backBtn3.addEventListener('click', () => {
+        if (isSaving) return;
+        haptic('light');
+        if (editReturnToConsole) { editReturnToConsole = false; syncSelections(); renderConsole({ resetScroll: true, focusHeading: true }); }
+        else { wizardStep = 2; renderWizard({ resetScroll: true, focusHeading: true }); }
       });
 
       document.getElementById('btnFinish3').addEventListener('click', async () => {
         const btn = document.getElementById('btnFinish3');
+        if (isSaving || btn.disabled) return;
+        isSaving = true;
         btn.disabled = true;
+        backBtn3.disabled = true;
         try {
           haptic('medium');
           state = await api('/api/miniapp/schedule', {
@@ -415,31 +638,42 @@
           });
           syncSelections();
           if (editReturnToConsole) {
+            isSaving = false;
             editReturnToConsole = false;
             toast('Расписание обновлено');
-            renderConsole();
+            renderConsole({ resetScroll: true, focusHeading: true });
             return;
           }
           const completed = await api('/api/miniapp/onboarding/complete', { method: 'POST' });
+          isSaving = false;
           lastCabinetAccess = completed.cabinetAccess || null;
           state = completed;
           syncSelections();
-          renderDoneScreen();
+          renderDoneScreen({ resetScroll: true, focusHeading: true });
         } catch (err) {
+          isSaving = false;
           btn.disabled = false;
+          backBtn3.disabled = false;
           toast(err.message);
         }
       });
     }
+
+    finishTransition(transitionOpts);
   }
 
-  function renderDoneScreen() {
+  function renderDoneScreen(transitionOpts = {}) {
+    cancelPendingSearch();
     const ws = state.workspace;
     const access = lastCabinetAccess;
+    isConsoleChrome = false;
+    syncTelegramChrome();
+    app.classList.remove('is-welcome');
+
     app.innerHTML = `
       <div class="hero-dark-card">
-        <img class="hero-mascot" src="${esc(urlOf(ws.mascotAsset))}" alt="Пикси">
-        <h2>Пикси настроен! <span class="brand-badge">AI</span></h2>
+        <img class="hero-mascot" src="${esc(urlOf(ws.mascotAsset))}" alt="Пикси" width="78" height="78">
+        <h1 tabindex="-1">Пикси настроен!</h1>
         <div class="hero-sub">
           Тариф «${esc(ws.tariffName)}» · конкурентов: ${selectedCompIds.size} · услуг: ${selectedSvcIds.size}<br>
           Отчёты: ${esc(formatScheduleSummary(ws))}
@@ -466,7 +700,7 @@
     document.getElementById('btnReturnChat').addEventListener('click', () => {
       haptic('medium');
       if (tg && tg.close) tg.close();
-      else { activeTab = 'home'; renderConsole(); }
+      else { activeTab = 'home'; renderConsole({ resetScroll: true }); }
     });
 
     const copyBtn = document.getElementById('btnCopyDoneCode');
@@ -478,11 +712,18 @@
       if (access && access.magicLinkUrl) openExternal(access.magicLinkUrl);
       else openCabinetMagicLink();
     });
-    document.getElementById('btnToConsole').addEventListener('click', () => { activeTab = 'home'; renderConsole(); });
+    document.getElementById('btnToConsole').addEventListener('click', () => { activeTab = 'home'; renderConsole({ resetScroll: true }); });
+
+    finishTransition(transitionOpts);
   }
 
-  function renderConsole() {
+  function renderConsole(transitionOpts = {}) {
+    cancelPendingSearch();
     const ws = state.workspace;
+    isConsoleChrome = true;
+    syncTelegramChrome();
+    app.classList.remove('is-welcome');
+
     let body = '';
     if (activeTab === 'home') {
       const access = lastCabinetAccess;
@@ -492,7 +733,7 @@
             ? '<div class="muted" style="font-size:12.5px;">Первый PDF-отчёт сейчас формируется и придёт в чат бота.</div><button type="button" class="full" id="btnRefreshState">Обновить статус отчёта</button>'
             : '');
       body = `
-        ${renderBrandBanner(ws, `Тариф «${ws.tariffName}» · ${selectedCompIds.size}/${ws.competitorsLimit} конк. · ${selectedSvcIds.size}/${ws.servicesLimit} усл.`, 0)}
+        ${renderBrandBanner(ws, `Тариф «${ws.tariffName}» · ${selectedCompIds.size}/${ws.competitorsLimit} конк. · ${selectedSvcIds.size}/${ws.servicesLimit} усл.`)}
         <div class="card">
           <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
             <span class="card-title">Отчёты</span>
@@ -519,7 +760,7 @@
       `;
     } else if (activeTab === 'setup') {
       body = `
-        ${renderBrandBanner(ws, 'Настройка мониторинга', 0)}
+        ${renderBrandBanner(ws, 'Настройка мониторинга')}
         <div class="card">
           <div style="display:flex; align-items:center; justify-content:space-between;">
             <span class="card-title">Конкуренты</span>
@@ -543,11 +784,11 @@
         </div>
       `;
     } else if (activeTab === 'tariffs') {
-      body = renderBrandBanner(ws, `Текущий тариф: «${ws.tariffName}»`, 0) + (state.plans || []).map(p => {
+      body = renderBrandBanner(ws, `Текущий тариф: «${ws.tariffName}»`) + (state.plans || []).map(p => {
         const cur = p.code === ws.tariffCode;
         return `<div class="card tariff-card ${cur ? 'current' : ''}">
           <div class="header">
-            <img src="${esc(urlOf(p.mascot))}" alt="${esc(p.nameRu)}">
+            <img src="${esc(urlOf(p.mascot))}" alt="${esc(p.nameRu)}" width="44" height="44" loading="lazy">
             <div>
               <strong>${esc(p.nameRu)}</strong> ${cur ? '<span class="badge badge-ok">Текущий</span>' : (p.code === 'rhythm' ? '<span class="badge">Популярный</span>' : '')}
               <div class="muted" style="font-size:12px;">${esc(p.tagline)}</div>
@@ -561,37 +802,36 @@
         </div>`;
       }).join('') + (ws.autoRenew ? '<button type="button" class="full danger-subtle" id="btnCancelMini">Отключить автопродление в 1 клик</button>' : '<div class="muted" style="text-align:center;">Автопродление отключено</div>');
     } else if (activeTab === 'faq') {
-      body = renderBrandBanner(ws, 'Частые вопросы', 0) + `<div class="card"><div class="card-title">Ответы</div>${(state.faq || []).map(f => `
+      body = renderBrandBanner(ws, 'Частые вопросы') + `<div class="card"><div class="card-title">Ответы</div>${(state.faq || []).map(f => `
         <details class="faq-item"><summary>${esc(f.q)}</summary><p>${esc(f.a)}</p></details>
       `).join('')}</div>`;
     }
 
     app.innerHTML = `${body}
-      <div class="bottom-bar dock-mode"><div class="bottom-dock">
+      <div class="bottom-bar dock-mode"><nav class="bottom-dock" aria-label="Разделы">
         <button type="button" class="tab-btn ${activeTab === 'home' ? 'active' : ''}" data-tab="home">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
           <span>Главная</span>
         </button>
         <button type="button" class="tab-btn ${activeTab === 'setup' ? 'active' : ''}" data-tab="setup">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span>Настройка</span>
         </button>
         <button type="button" class="tab-btn ${activeTab === 'tariffs' ? 'active' : ''}" data-tab="tariffs">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
           <span>Тарифы</span>
         </button>
         <button type="button" class="tab-btn ${activeTab === 'faq' ? 'active' : ''}" data-tab="faq">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
           <span>FAQ</span>
         </button>
-      </div></div>
+      </nav></div>
     `;
-    bindThemeToggle();
 
     app.querySelectorAll('[data-tab]').forEach(b => b.addEventListener('click', () => {
       haptic('light');
       activeTab = b.dataset.tab;
-      renderConsole();
+      renderConsole({ resetScroll: true });
     }));
 
     const pdfBtn = document.getElementById('btnDownloadPdf');
@@ -635,16 +875,19 @@
       try {
         state = await api('/api/miniapp/onboarding/reset', { method: 'POST' });
         lastCabinetAccess = null;
-        syncSelections(); wizardStep = 1; editReturnToConsole = false; renderWizard();
+        syncSelections();
+        wizardStep = 0;
+        editReturnToConsole = false;
+        renderWizard({ resetScroll: true, focusHeading: true });
       } catch (e) { rBtn.disabled = false; toast(e.message); }
     });
 
     const ecBtn = document.getElementById('btnEditComps');
-    if (ecBtn) ecBtn.addEventListener('click', () => { editReturnToConsole = true; wizardStep = 1; renderWizard(); });
+    if (ecBtn) ecBtn.addEventListener('click', () => { editReturnToConsole = true; wizardStep = 1; renderWizard({ resetScroll: true, focusHeading: true }); });
     const esBtn = document.getElementById('btnEditSvcs');
-    if (esBtn) esBtn.addEventListener('click', () => { editReturnToConsole = true; wizardStep = 2; renderWizard(); });
+    if (esBtn) esBtn.addEventListener('click', () => { editReturnToConsole = true; wizardStep = 2; renderWizard({ resetScroll: true, focusHeading: true }); });
     const edBtn = document.getElementById('btnEditSched');
-    if (edBtn) edBtn.addEventListener('click', () => { editReturnToConsole = true; wizardStep = 3; renderWizard(); });
+    if (edBtn) edBtn.addEventListener('click', () => { editReturnToConsole = true; wizardStep = 3; renderWizard({ resetScroll: true, focusHeading: true }); });
 
     app.querySelectorAll('[data-plan]').forEach(b => b.addEventListener('click', async () => {
       if (b.disabled) return;
@@ -665,6 +908,8 @@
         toast('Автопродление отключено'); renderConsole();
       } catch (e) { cBtn.disabled = false; toast(e.message); }
     });
+
+    finishTransition(transitionOpts);
   }
 
   function openExternal(url) {
@@ -737,6 +982,7 @@
       devMode = !!auth.devMode;
       state = await api('/api/miniapp/state');
       syncSelections();
+      wizardStep = 0;
       render();
     } catch (e) {
       app.innerHTML = `<div class="card"><strong>Ошибка подключения</strong><div class="muted">${esc(e.message)}</div></div>`;
