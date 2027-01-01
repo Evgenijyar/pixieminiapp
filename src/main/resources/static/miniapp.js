@@ -11,6 +11,50 @@
   const ICON_CHECK = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
 
   let isConsoleChrome = false;
+  let isOpeningCabinet = false;
+  const SHELL_MODES = ['is-welcome', 'is-done', 'is-stub'];
+
+  function setShellMode(mode) {
+    for (const m of SHELL_MODES) app.classList.toggle(m, m === mode);
+  }
+
+  let backButtonHandler = null;
+  if (tg && tg.BackButton && typeof tg.BackButton.onClick === 'function') {
+    tg.BackButton.onClick(() => {
+      if (typeof backButtonHandler === 'function') backButtonHandler();
+    });
+  }
+  function syncBackButton(handler) {
+    backButtonHandler = typeof handler === 'function' ? handler : null;
+    if (!tg || !tg.BackButton) return;
+    try {
+      if (backButtonHandler) tg.BackButton.show();
+      else tg.BackButton.hide();
+    } catch (_) {}
+  }
+
+  function isMobileClient() {
+    if (devMode) {
+      const qs = new URLSearchParams(window.location.search);
+      const forced = qs.get('platform');
+      if (forced === 'mobile') return true;
+      if (forced === 'desktop') return false;
+    }
+    const p = tg && tg.platform ? String(tg.platform).toLowerCase() : '';
+    if (p === 'tdesktop' || p === 'macos' || p === 'unigram') return false;
+    if (p === 'ios' || p === 'android' || p === 'android_x') return true;
+    if (navigator.userAgentData && navigator.userAgentData.mobile === true) return true;
+    const ua = navigator.userAgent || '';
+    if (/Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua)) return true;
+    if (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1) return true;
+    if (window.matchMedia && window.matchMedia('(pointer: coarse) and (hover: none)').matches) return true;
+    return false;
+  }
+
+  function formatCabinetDisplayHost(rawUrl) {
+    const cleaned = String(rawUrl || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    return cleaned || 'pixie.abs7.ru/app';
+  }
 
   function resolveSystemTheme() {
     if (tg && (tg.colorScheme === 'dark' || tg.colorScheme === 'light')) return tg.colorScheme;
@@ -266,7 +310,8 @@
   function renderWelcome(ws, compLimit, svcLimit, transitionOpts = {}) {
     isConsoleChrome = false;
     syncTelegramChrome();
-    app.classList.add('is-welcome');
+    syncBackButton(null);
+    setShellMode('is-welcome');
 
     const schedStepDesc = ws.isDaily
       ? 'Укажите удобное время ежедневной отправки отчёта в Telegram'
@@ -335,7 +380,8 @@
 
     isConsoleChrome = false;
     syncTelegramChrome();
-    app.classList.remove('is-welcome');
+    syncBackButton(null);
+    setShellMode('');
 
     if (wizardStep <= 1) {
       wizardStep = 1;
@@ -664,65 +710,112 @@
 
   function renderDoneScreen(transitionOpts = {}) {
     cancelPendingSearch();
-    const ws = state.workspace;
     const access = lastCabinetAccess;
+    const mobile = isMobileClient();
+    const displayHost = formatCabinetDisplayHost(access && access.cabinetUrl);
+    const hasCode = !!(access && access.formattedCode);
     isConsoleChrome = false;
     syncTelegramChrome();
-    app.classList.remove('is-welcome');
+    syncBackButton(null);
+    setShellMode('is-done');
+
+    const pcTitle = mobile ? 'Вход на ПК' : 'Вход в другом браузере';
+    const pcHint = mobile
+      ? 'Введите в браузере на компьютере:'
+      : 'Если авто-вход не сработал, откройте:';
 
     app.innerHTML = `
-      <div class="hero-dark-card">
-        <img class="hero-mascot" src="${esc(urlOf(ws.mascotAsset))}" alt="Пикси" width="78" height="78">
-        <h1 tabindex="-1">Пикси настроен!</h1>
-        <div class="hero-sub">
-          Тариф «${esc(ws.tariffName)}» · конкурентов: ${selectedCompIds.size} · услуг: ${selectedSvcIds.size}<br>
-          Отчёты: ${esc(formatScheduleSummary(ws))}
-        </div>
-        <button type="button" class="primary full" id="btnReturnChat">Вернуться в чат за первым отчётом</button>
-      </div>
-      <div class="card">
-        <div class="card-title">Доступ в личный кабинет на ПК</div>
-        ${access && access.formattedCode ? `
-          <div class="code-box">
-            <div>
-              <div class="muted" style="font-size:11.5px;">Одноразовый код для входа (10 мин)</div>
-              <div class="code-digits">${esc(access.formattedCode)}</div>
+      <div class="done-screen">
+        <div class="done-main">
+          <div class="done-hero">
+            <div class="done-mascot-wrap">
+              <img class="done-mascot" id="doneMascotImg" src="${esc(urlOf('/assets/pixie/pixie_done.png?v=4.1.0'))}" alt="Пикси" width="152" height="152" fetchpriority="high" decoding="async">
             </div>
-            <button type="button" id="btnCopyDoneCode">Копировать</button>
+            <h1 class="done-title" tabindex="-1">Пикси настроен!</h1>
           </div>
-          <div class="muted" style="font-size:12px;">Откройте на компьютере: <strong>${esc(access.cabinetUrl)}</strong></div>
-        ` : ''}
-        <button type="button" class="full" id="btnOpenCabDone">Открыть кабинет в 1 клик</button>
-        <button type="button" class="full" id="btnToConsole">Перейти в пульт Mini App</button>
+          <button type="button" class="primary btn-cta-done" id="btnDoneCabinet">Личный кабинет</button>
+        </div>
+
+        <section class="card done-pc-card" aria-label="${esc(pcTitle)}">
+          <h2 class="done-pc-title">${esc(pcTitle)}</h2>
+          <p class="done-pc-hint">${esc(pcHint)}</p>
+          <span class="done-pc-domain">${esc(displayHost)}</span>
+          <div class="done-code-block">
+            <span class="done-code-label">Одноразовый код (10 мин)</span>
+            ${hasCode
+              ? `<span class="done-code-digits num">${esc(access.formattedCode)}</span>`
+              : '<span class="done-code-fallback">Получите новый код в боте Пикси</span>'}
+          </div>
+        </section>
       </div>
     `;
 
-    document.getElementById('btnReturnChat').addEventListener('click', () => {
-      haptic('medium');
-      if (tg && tg.close) tg.close();
-      else { activeTab = 'home'; renderConsole({ resetScroll: true }); }
-    });
-
-    const copyBtn = document.getElementById('btnCopyDoneCode');
-    if (copyBtn && access && access.code) {
-      copyBtn.addEventListener('click', () => copyText(access.code, 'Код скопирован'));
+    const doneImg = document.getElementById('doneMascotImg');
+    if (doneImg) {
+      doneImg.addEventListener('error', () => {
+        if (doneImg.dataset.fb) return;
+        doneImg.dataset.fb = '1';
+        doneImg.src = urlOf('/assets/pixie/pixie_welcome.png?v=4.1.0');
+      });
     }
 
-    document.getElementById('btnOpenCabDone').addEventListener('click', () => {
-      if (access && access.magicLinkUrl) openExternal(access.magicLinkUrl);
-      else openCabinetMagicLink();
-    });
-    document.getElementById('btnToConsole').addEventListener('click', () => { activeTab = 'home'; renderConsole({ resetScroll: true }); });
+    const cabBtn = document.getElementById('btnDoneCabinet');
+    if (cabBtn) {
+      cabBtn.addEventListener('click', () => {
+        haptic('medium');
+        if (mobile) {
+          renderCabinetStubScreen({ resetScroll: true, focusHeading: true });
+        } else {
+          openCabinetMagicLink(cabBtn);
+        }
+      });
+    }
 
     finishTransition(transitionOpts);
   }
+
+  // === TEMPORARY MOBILE CABINET STUB (delete when PixieApp Mini App ships) ===
+  function renderCabinetStubScreen(transitionOpts = {}) {
+    cancelPendingSearch();
+    isConsoleChrome = false;
+    syncTelegramChrome();
+    setShellMode('is-stub');
+
+    const returnToDone = () => {
+      haptic('light');
+      renderDoneScreen({ resetScroll: true, focusHeading: true });
+    };
+    syncBackButton(returnToDone);
+
+    app.innerHTML = `
+      <div class="stub-screen">
+        <div class="stub-topbar">
+          <button type="button" class="btn-back-circle" id="btnStubBack" aria-label="Назад">${ICON_ARROW_LEFT}</button>
+        </div>
+        <div class="card stub-body">
+          <div class="stub-icon-wrap" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          </div>
+          <h1 class="stub-title" tabindex="-1">Личный кабинет</h1>
+          <p class="stub-desc">Мобильная версия кабинета в Telegram скоро появится здесь.</p>
+        </div>
+      </div>
+    `;
+
+    const backBtn = document.getElementById('btnStubBack');
+    if (backBtn) backBtn.addEventListener('click', returnToDone);
+
+    finishTransition(transitionOpts);
+  }
+  // === END TEMPORARY MOBILE CABINET STUB ===
 
   function renderConsole(transitionOpts = {}) {
     cancelPendingSearch();
     const ws = state.workspace;
     isConsoleChrome = true;
     syncTelegramChrome();
-    app.classList.remove('is-welcome');
+    syncBackButton(null);
+    setShellMode('');
 
     let body = '';
     if (activeTab === 'home') {
@@ -914,17 +1007,55 @@
 
   function openExternal(url) {
     if (tg && tg.openLink) tg.openLink(url);
-    else window.open(url, '_blank');
+    else window.open(url, '_blank', 'noopener');
+  }
+
+  function hasNativeTelegramOpenLink() {
+    const p = tg && tg.platform ? String(tg.platform).toLowerCase() : '';
+    return !!(tg && typeof tg.openLink === 'function' && (
+      p === 'tdesktop' || p === 'macos' || p === 'unigram' ||
+      p === 'ios' || p === 'android' || p === 'android_x'
+    ));
   }
 
   async function openCabinetMagicLink(btn) {
-    if (btn && btn.disabled) return;
-    if (btn) btn.disabled = true;
+    if (isOpeningCabinet || (btn && btn.disabled)) return;
+    isOpeningCabinet = true;
+    const origText = btn ? btn.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Открываем…';
+    }
+    const useNative = hasNativeTelegramOpenLink();
+    const pendingWin = !useNative ? window.open('', '_blank') : null;
+    if (pendingWin) {
+      try { pendingWin.opener = null; } catch (_) {}
+    }
     try {
       const r = await api('/api/miniapp/magic-link', { method: 'POST' });
-      openExternal(r.url);
-    } catch (e) { toast(e.message); }
-    finally { if (btn) btn.disabled = false; }
+      const targetUrl = r && typeof r.url === 'string' ? r.url : '';
+      if (!/^https?:\/\//i.test(targetUrl)) {
+        throw new Error('Некорректная ссылка для входа');
+      }
+      if (pendingWin && !pendingWin.closed) {
+        pendingWin.location.href = targetUrl;
+      } else if (useNative) {
+        tg.openLink(targetUrl);
+      } else {
+        openExternal(targetUrl);
+      }
+    } catch (e) {
+      if (pendingWin && !pendingWin.closed) {
+        try { pendingWin.close(); } catch (_) {}
+      }
+      toast((e && e.message) ? e.message : 'Не удалось открыть кабинет');
+    } finally {
+      isOpeningCabinet = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    }
   }
 
   async function downloadLatestPdf(btn) {

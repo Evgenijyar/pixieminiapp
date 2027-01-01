@@ -1179,7 +1179,7 @@ public class MiniAppService {
             List<String> existing = jdbc.query("""
                     SELECT short_code FROM saas.cabinet_auth_challenges
                     WHERE mode = 'BOT_CODE' AND status = 'PENDING'
-                      AND user_id = ? AND workspace_id = ? AND expires_at > clock_timestamp()
+                      AND user_id = ? AND workspace_id = ? AND expires_at > clock_timestamp() + INTERVAL '2 minutes'
                     ORDER BY id DESC LIMIT 1
                     """, (rs, i) -> rs.getString("short_code"), userId, workspaceId);
             if (!existing.isEmpty() && existing.get(0) != null && existing.get(0).length() == 6) {
